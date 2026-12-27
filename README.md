@@ -1,117 +1,152 @@
+<div align="center">
+
+<img src="assets/icono-ventana.png" alt="Icono de TrackTarkov: un hombre con ushanka, sonrisa de loco y un cigarro" width="128">
+
 # TrackTarkov
 
-Tracker local de misiones, objetos y hideout de Escape from Tarkov para el personaje de temporada. Escrito en Rust con egui.
+Qué hacer, qué llevar y qué te falta en Escape from Tarkov, en tu segundo monitor.
 
-## Usarlo
+[![Última versión](https://img.shields.io/github/v/release/adrmoralf/TrackTarkov?label=versi%C3%B3n&color=5b7fa6)](https://github.com/adrmoralf/TrackTarkov/releases/latest)
+
+**[Descargar para Windows](https://github.com/adrmoralf/TrackTarkov/releases/latest/download/tracktarkov.exe)** · [Novedades de cada versión](https://github.com/adrmoralf/TrackTarkov/releases)
+
+</div>
+
+![Pantalla Raid con el plano de Customs: objetivos numerados sobre el mapa, la lista de misiones a la derecha y los objetos que hay que llevar debajo](docs/capturas/raid.png)
+
+TrackTarkov lleva la cuenta de las misiones, los objetos y el hideout de tu **personaje de temporada**. Es un solo programa en español, sin cuenta ni navegador, y tu progreso se queda en tu ordenador. Los datos salen de la wiki oficial y de tarkov.dev, y se actualizan solos.
+
+## Empezar
+
+1. Descarga [`tracktarkov.exe`](https://github.com/adrmoralf/TrackTarkov/releases/latest/download/tracktarkov.exe) y ponlo en la carpeta que quieras. No se instala.
+2. Ábrelo. La primera vez necesita conexión para bajar los datos; después también funciona sin ella.
+3. Di tu facción, tu nivel y cómo tienes el hideout.
+
+> [!NOTE]
+> El programa no está firmado, así que Windows puede avisar la primera vez. Para abrirlo, pulsa **Más información** y **Ejecutar de todas formas**.
+
+## Qué hace
+
+### Raid
+
+Eliges mapa y ves juntos los objetivos pendientes, dónde están y lo que te falta por llevar. Un número relleno es una misión lista; uno solo con borde dorado, una a la que le falta algo.
+
+<img src="docs/capturas/filtros.png" alt="Menú de filtros del plano: objetivos, salidas de PMC y de Scav, pasos a otros mapas, nombres de zonas, cerraduras, palancas y jefes" width="263" align="right">
+
+- La rueda acerca, se arrastra para mover el plano y con doble clic vuelve entero.
+- Se puede cambiar de planta.
+- **Filtros** enciende o apaga las salidas de PMC y de Scav, los pasos a otros mapas, las cerraduras, las palancas y los jefes.
+- Una salida rellena está abierta sin más. Una hueca pide algo, y al pasar el ratón dice qué.
+
+<br clear="both">
+
+### Misiones
+
+Todas las de la temporada, con lo que falta para desbloquear cada una, sus objetivos, las recompensas y la guía de la wiki.
+
+![Pantalla Misiones: comerciantes a la izquierda, lista de misiones con lo que falta para cada una y la ficha de Shortage a la derecha](docs/capturas/misiones.png)
+
+Los comerciantes que abre la historia cuentan como cerrados hasta que dices que los tienes. Lo que el programa no puede comprobar, como el karma, se marca a mano.
+
+### Objetos
+
+Solo los iconos de lo que te falta, con la cantidad. El dibujo de la esquina dice para qué es: una hoja, para entregarlo; una chincheta, para colocarlo en raid; una llave, para abrir una zona; una casa, para el hideout.
+
+![Pantalla Objetos: cuadrícula de iconos con la cantidad que falta de cada uno y la ficha de una llave abierta](docs/capturas/objetos.png)
+
+<img src="docs/capturas/como-conseguirlo.png" alt="Ficha de la mira REAP-IR: misiones que la piden, cómo fabricarla en el Workbench y el trueque con Mechanic" width="300" align="right">
+
+Al pulsar uno ves qué misión o módulo lo pide y **cómo conseguirlo**:
+
+- precio en el mercado y en los comerciantes;
+- trueques;
+- fabricación en el hideout.
+
+Primero sale lo que ya puedes usar, de más barato a más caro. De lo demás, dice qué te falta para tenerlo.
+
+<br clear="both">
+
+### Hideout
+
+Un plano con todos los módulos. Al pulsar uno salen sus niveles, los materiales y el botón para subirlo; una flecha marca los que ya puedes subir. Es un esquema, no la distribución exacta del juego.
+
+![Pantalla Hideout: plano con los módulos y, a la derecha, los materiales de los niveles 2 y 3 del Generator](docs/capturas/hideout.png)
+
+### Árbol
+
+Qué misión lleva a cuál, por comerciante o para una misión concreta.
+
+![Pantalla Árbol: cadenas de misiones de Prapor unidas por líneas](docs/capturas/arbol.png)
+
+### Y además
+
+- **Novedades** enseña qué ha cambiado en las misiones desde la última actualización.
+- **Deshacer**: si marcas algo sin querer, puedes volver atrás paso a paso.
+- Los nombres de misiones, objetos y salidas van siempre en inglés, como en la wiki. Lo que hay que hacer en cada misión se lee en español o en inglés, con el icono de idioma.
+- La letra crece con la ventana. Las animaciones se pueden quitar en **Personaje**.
+
+## Marcado automático
+
+Viene apagado y se activa en **Personaje**. El programa lee los registros que el juego deja en su carpeta `Logs` y:
+
+- marca las misiones cuando las entregas o las fallas, también las que ya hayas hecho esta temporada;
+- enseña cuáles tienes en curso y avisa de las que aún no has aceptado;
+- abre el mapa al entrar en una raid.
+
+Los objetivos sueltos no aparecen en los registros, así que se marcan a mano. Las misiones diarias no cuentan. Lo que corrijas no se vuelve a marcar solo.
+
+> [!IMPORTANT]
+> Solo abre esos archivos de texto para leerlos: no toca el juego ni envía nada fuera. Battlestate no ha dicho si lo permite, así que actívalo solo si te parece bien.
+
+## ¿Es para ti?
+
+Está hecho para una persona, un personaje de temporada y Windows. Si juegas en equipo, quieres ver tu progreso en varios dispositivos o llevas el personaje normal o PvE, te conviene más [TarkovTracker](https://tarkovtracker.org), que es una web y hace todo eso.
+
+Lo que todavía no tiene:
+
+- End of the Line no tiene plano: se ve la lista de salidas.
+- De Terminal hay plano, pero no la posición de sus salidas.
+- Los precios son los de la temporada, en euros, y aún hay pocos.
+
+## Tu progreso y tus datos
+
+Todo está en `%APPDATA%\TrackTarkov`, fuera del programa, así que al cambiar de versión sigues donde estabas:
+
+| Dentro | Qué es |
+| --- | --- |
+| `progreso.json` | Tu progreso |
+| `copias\` | Las últimas 20 copias; se guarda una al abrir si algo ha cambiado |
+| `archivo\` | El progreso de temporadas anteriores |
+| `cache\` | Datos e imágenes descargados. Se puede borrar |
+
+Solo se conecta para descargar: los datos de tarkov.dev y de la wiki, y las versiones nuevas de GitHub.
+
+## Versiones nuevas
+
+Al abrirse, mira si hay una versión nueva y la ofrece arriba con el botón **Actualizar**. La descarga, se cierra y se vuelve a abrir solo, sin tocar tu progreso.
+
+Solo instala un archivo bajado por HTTPS de este repositorio, más nuevo que el que tienes y cuya huella SHA-256 coincide con la que publica GitHub. La versión anterior queda al lado como `tracktarkov.anterior` hasta que la nueva se abre bien.
+
+## Compilarlo
+
+Hace falta [Rust](https://rustup.rs) 1.95 o posterior.
 
 ```
+git clone https://github.com/adrmoralf/TrackTarkov
+cd TrackTarkov
 cargo build --release
 target\release\tracktarkov.exe
 ```
 
-La primera vez descarga los datos y pregunta por tu personaje. Después funciona también sin conexión.
+Está escrito en Rust con [egui](https://github.com/emilk/egui). En [docs/desarrollo.md](docs/desarrollo.md) está cómo se reparte el código, las pruebas y cómo se publica una versión; en [DESIGN.md](DESIGN.md), el diseño.
 
-## Pantallas
+## De dónde sale todo
 
-- **Raid**: eliges mapa y ves juntos los objetivos pendientes, dónde están y lo que te falta por llevar. En el plano, un número relleno es una misión lista y uno solo con borde dorado, una a la que le falta algo. La rueda o los botones acercan, se arrastra para moverlo y doble clic vuelve al plano entero. Al lado se elige la planta. **Filtros** enciende o apaga las salidas de PMC y de Scav, los pasos a otros mapas, las cerraduras, las palancas y los jefes. Una salida rellena está abierta sin más; una hueca pide algo, y al pasar el ratón dice qué.
-- **Misiones**: todas, con filtros, requisitos y la guía de la wiki. Los comerciantes que abre la historia cuentan como cerrados hasta que dices que los tienes, y las condiciones que el programa no puede comprobar (karma, pasos de la historia) se marcan a mano.
-- **Objetos**: los iconos de lo que falta, con la cantidad. También salen las llaves y lo que hay que colocar durante la raid. El dibujo de la esquina dice para qué es: una hoja, para entregar en una misión; una chincheta, para colocarlo; una llave, para abrir una zona; una casa, para el hideout. Arriba se puede ocultar cada tipo. Al pulsar un icono salen el nombre, para qué es y los botones para apuntar los que tienes. Debajo, cómo conseguirlo: precio en el mercado y en los comerciantes, trueques y fabricación en el hideout, con lo que ya puedes usar primero y de más barato a más caro.
-- **Hideout**: un plano con todos los módulos. Al pulsar uno salen sus niveles y materiales, y el botón para subirlo. Una flecha marca los que ya puedes subir. Es un esquema, no la distribución exacta del juego.
-- **Árbol**: qué misión lleva a cuál.
-- **Novedades**: qué ha cambiado en las misiones.
+- **[Wiki oficial](https://escapefromtarkov.fandom.com)**: qué misiones están vigentes y en qué orden, niveles de lealtad, guías, y qué salidas tiene cada mapa y qué piden. Textos e imágenes con licencia CC BY-NC-SA.
+- **[tarkov.dev](https://tarkov.dev)**: objetivos y su posición, objetos, recompensas, hideout, precios, trueques, fabricación y textos en español. También los planos de The Lab, The Labyrinth e Icebreaker, con los colores cambiados.
+- **[tarkov-dev-svg-maps](https://github.com/the-hideout/tarkov-dev-svg-maps)**, por Shebuka y colaboradores: los demás planos, con los colores cambiados. CC BY-NC-SA 4.0; su licencia prohíbe usarlos en trampas.
+- **[Source Serif 4](https://github.com/adobe-fonts/source-serif)** y **[Source Sans 3](https://github.com/adobe-fonts/source-sans)**, de Adobe: las letras. OFL (`assets/*-OFL.txt`).
 
-Las misiones, objetos, módulos y extracciones se nombran siempre en inglés, como en la wiki. Arriba a la derecha están los iconos de actualizar los datos, versión del programa, nivel, idioma y personaje; al pasar el ratón dicen qué hacen. El del idioma cambia el idioma de lo que hay que hacer en cada misión.
+El código tiene licencia [MIT](LICENSE). No cubre lo de la lista de arriba ni las imágenes del juego que salen en las capturas, que siguen con la suya.
 
-La letra crece con la ventana, para leerla en un segundo monitor. Las animaciones duran menos de un segundo y en reposo la ventana no se redibuja; se pueden quitar en Personaje.
-
-## Marcado automático
-
-Se activa en **Personaje**. Mientras está encendido, el programa lee los registros que el juego deja en su carpeta `Logs` y:
-
-- marca las misiones cuando las entregas o las fallas, también las de esta temporada que ya hayas hecho;
-- enseña cuáles tienes en curso y avisa de las que aún no has aceptado;
-- abre el mapa al entrar en una raid.
-
-Solo cuenta lo del personaje de temporada y no hace caso de las misiones diarias. Los objetivos sueltos no aparecen en los registros, así que se marcan a mano. Lo que corrijas no se vuelve a marcar solo.
-
-Son archivos de texto que se abren para leer: el juego no se toca ni se envía nada fuera. Battlestate no ha dicho si lo permite, y por eso viene apagado.
-
-## Versiones nuevas
-
-Al abrirse, el programa mira si hay una versión nueva en [GitHub](https://github.com/adrmoralf/TrackTarkov/releases) y, si la hay, la ofrece arriba con el botón **Actualizar**. También se puede buscar a mano con el icono de la flecha. Al actualizar, se descarga, se cierra y se vuelve a abrir solo; el progreso no se toca.
-
-Solo se instala un archivo bajado por HTTPS de este repositorio, más nuevo que el instalado y cuya huella SHA-256 coincide con la que publica GitHub. La versión anterior queda al lado como `tracktarkov.anterior` hasta que la nueva se abre bien. El programa no está firmado, así que Windows puede avisar la primera vez que lo bajes a mano.
-
-Para publicar una versión: cambia `version` en `Cargo.toml`, haz el commit y sube una etiqueta con lo que cambia. GitHub la compila y la publica.
-
-```
-git tag -a v0.3.0 -m "Lo que cambia"
-git push origin main v0.3.0
-```
-
-## Tu progreso
-
-Está en `%APPDATA%\TrackTarkov\progreso.json`, fuera del programa: al cambiar de versión se sigue usando el mismo. Cada vez que lo abres se guarda una copia en la carpeta `copias` si algo ha cambiado (las últimas 20). Solo puede haber una ventana abierta a la vez.
-
-## De dónde salen los datos
-
-- **[Wiki oficial](https://escapefromtarkov.fandom.com)**: qué misiones están vigentes, misiones de temporada, niveles de lealtad, orden de las misiones, acceso a los comerciantes, guías, y qué salidas tiene cada mapa y qué piden.
-- **[tarkov.dev](https://tarkov.dev)**: objetivos y su posición, objetos, recompensas, hideout, mapas, precios, trueques, fabricación y textos en español. Se usan sus datos de temporada: las misiones, salidas y precios no son los del modo normal, y el mercado va en euros.
-
-Se comprueban al abrir el programa y cada hora. Solo se descarga lo que ha cambiado. Los cambios aparecen en la pestaña Novedades.
-
-End of the Line no tiene plano: ahí se ve la lista de salidas. De Terminal hay plano, pero no la posición de sus salidas.
-
-## Licencias
-
-- Textos e imágenes de la wiki: CC BY-NC-SA.
-- Planos: [tarkov-dev-svg-maps](https://github.com/the-hideout/tarkov-dev-svg-maps), por Shebuka y colaboradores, CC BY-NC-SA 4.0. Se descargan al actualizar y se muestran con otros colores. Su licencia prohíbe usarlos en trampas.
-- Planos de The Lab, The Labyrinth e Icebreaker: imágenes de [tarkov.dev](https://tarkov.dev), con los colores cambiados.
-- Letras: [Source Serif 4](https://github.com/adobe-fonts/source-serif) y [Source Sans 3](https://github.com/adobe-fonts/source-sans), de Adobe, OFL (`assets/*-OFL.txt`).
-
-## Dónde se guarda
-
-En `%APPDATA%\TrackTarkov`:
-
-- `progreso.json`: tu progreso.
-- `archivo\`: copias que se guardan al empezar una temporada nueva.
-- `cache\`: datos e imágenes descargados. Se puede borrar.
-
-La variable `TRACKTARKOV_DIR` cambia esa carpeta.
-
-## Código
-
-| Archivo | Contenido |
-| --- | --- |
-| `src/tarkovdev.rs` | Descarga y conversión de tarkov.dev |
-| `src/wiki.rs` | Lectura de la wiki y unión con lo anterior |
-| `src/exits.rs` | Qué salidas existen y qué piden, según la wiki |
-| `src/sync.rs` | Actualización y detección de cambios |
-| `src/progress.rs` | Progreso, requisitos y objetos necesarios |
-| `src/logs.rs` | Lectura de los registros del juego |
-| `src/auto.rs` | Qué se marca con ellos |
-| `src/update.rs` | Versiones nuevas del programa |
-| `src/market.rs` | Comprar, cambiar o fabricar un objeto |
-| `src/raid.rs` | Qué hacer y qué llevar en cada mapa |
-| `src/images.rs` | Imágenes y planos |
-| `src/ui/` | Interfaz (`theme.rs` tiene los colores) |
-
-El diseño está descrito en `DESIGN.md`.
-
-## Pruebas
-
-```
-cargo test
-```
-
-Las que usan la red y la GPU se lanzan aparte, con una carpeta de pruebas:
-
-```
-$env:TRACKTARKOV_DIR = "$env:TEMP\tktest"
-cargo test live -- --ignored
-cargo test tour -- --ignored
-cargo test motion -- --ignored
-cargo test published -- --ignored
-```
-
-`tour` recorre la interfaz sin abrir ventanas y deja capturas en `capturas`. `motion` deja fotogramas de las animaciones en `animaciones`.
+TrackTarkov es un proyecto de aficionado, sin relación con Battlestate Games; Escape from Tarkov y sus imágenes son de Battlestate Games.

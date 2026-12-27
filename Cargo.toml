@@ -2,6 +2,7 @@
 name = "tracktarkov"
 version = "0.3.0"
 edition = "2024"
+license = "MIT"
 description = "Tracker local de misiones y hideout de Escape from Tarkov"
 
 [dependencies]
