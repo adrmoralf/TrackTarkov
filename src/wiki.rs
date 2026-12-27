@@ -35,6 +35,19 @@ pub struct Wiki {
     pub seasonal: Vec<String>,
     #[serde(default)]
     pub season: Option<Season>,
+    /// Lo que hay que hacer para tratar con cada comerciante.
+    #[serde(default)]
+    pub access: Vec<Access>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Access {
+    pub trader: String,
+    /// Misión o capítulo de la historia.
+    pub title: String,
+    pub story: bool,
+    /// Basta con aceptar la misión.
+    pub accept: bool,
 }
 
 fn query(agent: &ureq::Agent, params: &[(String, String)]) -> Res<Value> {
@@ -194,6 +207,10 @@ impl Wiki {
             return Err("No entiendo la lista de misiones de la wiki".into());
         }
         self.listed = list;
+        let access = parse_access(&page.text);
+        if !access.is_empty() {
+            self.access = access;
+        }
         Ok(())
     }
 
@@ -229,13 +246,29 @@ impl Wiki {
             let l = self.real(l);
             known.get(l).cloned().or_else(|| extra.contains(&l).then(|| format!("{ID_PREFIX}{l}")))
         };
+        for a in &self.access {
+            let Some(t) = cat.traders.iter_mut().find(|t| t.name == a.trader) else { continue };
+            if a.story {
+                t.story = Some(a.title.clone());
+            } else if let Some(task) = resolve(&a.title) {
+                let status = if a.accept { "active" } else { "complete" };
+                t.opened_by = Some(Prereq { task, status: vec![status.into()], faction: None });
+            }
+        }
         let traders = cat.traders.clone();
+        let mut pages: HashMap<String, u32> = HashMap::new();
+        for t in &cat.tasks {
+            *pages.entry(self.real(&t.wiki_title).to_owned()).or_default() += 1;
+        }
+        let ids: HashSet<String> = cat.tasks.iter().map(|t| t.id.clone()).collect();
         for t in &mut cat.tasks {
             t.seasonal = self.seasonal.iter().any(|s| s == self.real(&t.wiki_title));
-            let alive = |r: &Prereq| known.values().any(|id| *id == r.task);
-            t.prereqs.retain(alive);
-            if t.prereqs.is_empty() && t.pool.is_none() && let Some(p) = self.page(&t.wiki_title) {
-                Requirements::parse(&t.wiki_title, &p.text, &traders, &resolve).apply(t);
+            t.prereqs.retain(|r| ids.contains(&r.task));
+            if let Some(p) = self.page(&t.wiki_title) {
+                let resolve = |l: &str| resolve(l).filter(|_| pages.get(self.real(l)).is_none_or(|n| *n == 1));
+                // Varias misiones con la misma página: no se sabe a cuál se refiere.
+                let own = pages.get(self.real(&t.wiki_title)) == Some(&1);
+                Requirements::parse(&t.wiki_title, &p.text, &traders, &resolve).apply(t, own);
             }
         }
         let by_name: HashMap<String, &String> = items.iter().map(|(id, i)| (fold(&i.name.en), id)).collect();
@@ -243,10 +276,15 @@ impl Wiki {
             let text = &self.pages[*title].text;
             let mut t = parse_quest(title, text, cat, &by_name);
             t.seasonal = self.seasonal.iter().any(|s| s == title);
-            Requirements::parse(title, text, &traders, &resolve).apply(&mut t);
+            Requirements::parse(title, text, &traders, &resolve).apply(&mut t, true);
             t
         }).collect();
         cat.tasks.extend(new);
+        // Sin otra previa, lo que falta es poder hablar con el comerciante.
+        for t in cat.tasks.iter_mut().filter(|t| t.prereqs.is_empty()) {
+            let by = traders.iter().find(|x| x.id == t.trader).and_then(|x| x.opened_by.clone());
+            t.prereqs.extend(by.filter(|r| r.task != t.id));
+        }
     }
 }
 
@@ -262,6 +300,16 @@ fn parse_list(text: &str) -> Vec<String> {
         .filter(|t| seen.insert(t.clone())).collect()
 }
 
+/// "To get access to [[Jaeger]] you need to complete the quest [[Introduction]]".
+fn parse_access(text: &str) -> Vec<Access> {
+    re!(r"get access to (?:the )?\[\[([^\]|#]+)[^\]]*\]\][^\[\n]*?(story chapter|complete the quest|accept the quest) \[\[([^\]|#]+)")
+        .captures_iter(text)
+        .map(|c| Access {
+            trader: c[1].trim().to_owned(), title: c[3].trim().to_owned(),
+            story: &c[2] == "story chapter", accept: c[2].starts_with("accept"),
+        }).collect()
+}
+
 /// Requisitos de una misión según su ficha y su sección "Requirements".
 #[derive(Default, Debug)]
 struct Requirements {
@@ -269,6 +317,9 @@ struct Requirements {
     any: bool,
     levels: Vec<(String, u8)>,
     notes: Vec<String>,
+    player_level: u32,
+    pool: Option<u32>,
+    pool_side: Option<(u32, u32)>,
 }
 
 impl Requirements {
@@ -279,14 +330,22 @@ impl Requirements {
         for part in re!(r"(?i)<br\s*/?>").split(&previous) {
             out.tasks(part, title, resolve);
         }
+        // "40", o "PvP: 30<br/>PvE: 20".
+        out.player_level = infobox(text, "PMC level").and_then(|l| re!(r"\d+").find(&l)?.as_str().parse().ok()).unwrap_or(0);
+        if let Some(q) = infobox(text, "LL quests") {
+            let side = |f: &str| q.split(f).nth(1).and_then(|r| re!(r"^:\s*(\d+)").captures(r)?[1].parse().ok());
+            out.pool_side = side("BEAR").zip(side("USEC"));
+            out.pool = q.trim().parse().ok().filter(|n| *n > 0);
+        }
         for line in section(text, "Requirements").unwrap_or_default().lines().filter(|l| l.starts_with('*')) {
             let line = line.trim_start_matches('*').trim();
             if let Some(c) = re!(r"(?i)loyalty level (\d) with").captures(line) {
                 let n = c[1].parse().unwrap_or(1);
                 out.levels.extend(links(line).iter()
                     .filter_map(|l| traders.iter().find(|t| t.name == *l)).map(|t| (t.id.clone(), n)));
-            } else if !out.tasks(line, title, resolve) && !line.contains("Seasonal mode") && !line.ends_with(':') {
-                out.notes.push(plain(line));
+            } else if !out.tasks(line, title, resolve) && !line.ends_with(':')
+                && !line.contains("Seasonal mode") && !line.contains("only obtainable by") {
+                out.notes.push(plain(line).trim_end_matches('.').to_owned());
             }
         }
         out
@@ -308,9 +367,20 @@ impl Requirements {
         hit
     }
 
-    fn apply(self, t: &mut Task) {
-        t.prereqs = self.prereqs.into_iter().filter(|r| r.task != t.id).collect();
-        t.any_prereq = self.any;
+    /// Completa lo que diga tarkov.dev. `own`: la página describe solo esta misión.
+    fn apply(self, t: &mut Task, own: bool) {
+        t.player_level = t.player_level.max(self.player_level);
+        if t.pool.is_none() && t.pool_side.is_none() {
+            (t.pool, t.pool_side) = (self.pool, self.pool_side);
+        }
+        // Con cupo, un "esta o esta" de la wiki son solo las misiones que lo van llenando.
+        let filler = self.any && t.pool.is_some();
+        let prereqs: Vec<Prereq> = self.prereqs.into_iter().filter(|r| r.task != t.id).collect();
+        let news = prereqs.iter().any(|r| !t.prereqs.iter().any(|x| x.task == r.task));
+        if own && news && !filler {
+            t.prereqs = prereqs;
+            t.any_prereq = self.any;
+        }
         for (who, n) in self.levels {
             if who == t.trader {
                 t.ll = t.ll.max(n);
@@ -474,6 +544,7 @@ fn parse_quest(
             count,
             maps: here,
             items: wanted,
+            ..Default::default()
         });
     }
     let giver = infobox(text, "given by").map(|g| plain(&g)).unwrap_or_default();
@@ -484,7 +555,6 @@ fn parse_quest(
         name: Text::same(title),
         trader: cat.traders.iter().find(|t| t.name == giver).map(|t| t.id.clone()).unwrap_or_default(),
         wiki_title: title.to_owned(),
-        player_level: infobox(text, "PMC level").and_then(|l| re!(r"\d+").find(&l)?.as_str().parse().ok()).unwrap_or(0),
         maps,
         ll: infobox(text, "LL requirement").and_then(|l| l.parse().ok()).unwrap_or(1),
         prestige: title.contains("(Prestige"),
@@ -628,13 +698,13 @@ mod tests {
     fn parsed() -> Task {
         let cat = Catalog {
             maps: vec!["Woods".into(), "Reserve".into()],
-            traders: vec![Trader { id: "pk".into(), name: "Peacekeeper".into(), image: String::new(), max_level: 4 }],
+            traders: vec![Trader { id: "pk".into(), name: "Peacekeeper".into(), image: String::new(), max_level: 4, opened_by: None, story: None }],
             ..Default::default()
         };
         let ids: Vec<(String, String)> = ["Salewa first aid kit", "RB-PSP1 key", "RB-PSP2 key"].iter().map(|n| (fold(n), format!("id-{n}"))).collect();
         let items = ids.iter().map(|(n, i)| (n.clone(), i)).collect();
         let mut t = parse_quest("Rerouting...", QUEST, &cat, &items);
-        Requirements::parse("Rerouting...", QUEST, &cat.traders, &|l| l.starts_with("Lay").then(|| format!("wiki:{l}"))).apply(&mut t);
+        Requirements::parse("Rerouting...", QUEST, &cat.traders, &|l| l.starts_with("Lay").then(|| format!("wiki:{l}"))).apply(&mut t, true);
         t
     }
 
@@ -672,7 +742,7 @@ mod tests {
 
     #[test]
     fn requirements_are_understood() {
-        let tr = |n: &str| Trader { id: n.to_lowercase(), name: n.into(), image: String::new(), max_level: 4 };
+        let tr = |n: &str| Trader { id: n.to_lowercase(), name: n.into(), image: String::new(), max_level: 4, opened_by: None, story: None };
         let get = |prev: &str, req: &str| {
             let text = format!("{{{{Infobox quest\n|previous = {prev}\n}}}}\n==Requirements==\n{req}\n==Rewards==\n");
             Requirements::parse("Me", &text, &[tr("Skier"), tr("Jaeger")], &|l| l.starts_with('Q').then(|| l.to_owned()))
@@ -684,7 +754,37 @@ mod tests {
         assert_eq!((r.prereqs[1].status[0].as_str(), r.any), ("complete", false));
         let r = get("[[Me#Requirements|See requirements]]", "* Reach Loyalty Level 3 with [[Skier]] and [[Jaeger]].\n* Complete the quests:\n** [[Q9]]\n* Ask [[Skier]] nicely.");
         assert_eq!(r.levels, [("skier".to_owned(), 3), ("jaeger".to_owned(), 3)]);
-        assert_eq!((r.prereqs.len(), r.notes), (1, vec!["Ask Skier nicely.".to_owned()]));
+        assert_eq!((r.prereqs.len(), r.notes), (1, vec!["Ask Skier nicely".to_owned()]));
+    }
+
+    #[test]
+    fn wiki_fills_in_what_tarkov_dev_misses() {
+        let need = |id: &str| Prereq { task: id.into(), status: vec!["complete".into()], faction: None };
+        let apply = |prereqs: Vec<Prereq>, pool: Option<u32>, own: bool, infobox: &str| {
+            let mut t = Task { id: "me".into(), prereqs, pool, player_level: 5, ..Default::default() };
+            let text = format!("{{{{Infobox quest\n{infobox}\n}}}}\n");
+            Requirements::parse("Me", &text, &[], &|l| l.starts_with('Q').then(|| l.to_owned())).apply(&mut t, own);
+            t
+        };
+        let ids = |t: &Task| t.prereqs.iter().map(|r| r.task.clone()).collect::<Vec<_>>();
+        // La wiki corrige la previa.
+        assert_eq!(ids(&apply(vec![need("Q1")], None, true, "|previous = [[Q2]]")), ["Q2"]);
+        // Salvo que la página sea de varias misiones, haya cupo o tarkov.dev pida más.
+        assert_eq!(ids(&apply(vec![need("Q1")], None, false, "|previous = [[Q2]]")), ["Q1"]);
+        assert!(ids(&apply(vec![], Some(2), true, "|previous = [[Q1]]<br/>or<br/>[[Q2]]")).is_empty());
+        assert_eq!(ids(&apply(vec![need("Q1"), need("Q2")], None, true, "|previous = [[Q2]]")), ["Q1", "Q2"]);
+        let t = apply(vec![], None, true, "|previous = BEAR: Accept [[Q1]]<br/>USEC: Accept [[Q2]]\n|LL quests = BEAR: 2<br/>USEC: 0\n|PMC level = 20");
+        assert_eq!((t.prereqs.len(), t.player_level, t.quota("BEAR"), t.quota("USEC")), (2, 20, 2, 0));
+        assert_eq!(apply(vec![], None, true, "|LL quests = 3").quota("BEAR"), 3);
+    }
+
+    #[test]
+    fn trader_access_is_read() {
+        let a = parse_access("'''Note:''' To get access to [[Prapor]] you need to progress through the story chapter [[Tour]].\n\
+            '''Note:''' To get access to [[Jaeger]] you need to complete the quest [[Introduction]] from [[Mechanic]].\n\
+            '''Note:''' To get access to the [[BTR Driver]] quests you need to accept the quest [[A Helping Hand]] from [[Mechanic]].");
+        let got: Vec<_> = a.iter().map(|a| (a.trader.as_str(), a.title.as_str(), a.story, a.accept)).collect();
+        assert_eq!(got, [("Prapor", "Tour", true, false), ("Jaeger", "Introduction", false, false), ("BTR Driver", "A Helping Hand", false, true)]);
     }
 
     #[test]

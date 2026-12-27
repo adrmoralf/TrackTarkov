@@ -46,8 +46,8 @@ struct Layout2 {
     single: usize,
 }
 
-const NODE: Vec2 = vec2(210.0, 44.0);
-const STEP: Vec2 = vec2(270.0, 56.0);
+const NODE: Vec2 = vec2(224.0, 48.0);
+const STEP: Vec2 = vec2(284.0, 60.0);
 
 impl State {
     pub fn show(&mut self, i: usize) {
@@ -58,7 +58,7 @@ impl State {
         if self.scope == Scope::First && let Some(t) = cx.cat.traders.first() {
             (self.scope, self.dirty) = (Scope::Trader(t.id.clone()), true);
         }
-        Panel::top("arbol").frame(panel(BG, 10)).show(ui, |ui| self.controls(ui, cx));
+        Panel::top("arbol").show_separator_line(false).frame(panel(BG, 0).inner_margin(Margin::symmetric(20, 10))).show(ui, |ui| self.controls(ui, cx));
         if self.dirty || self.faction != cx.p.faction {
             let set = self.members(cx);
             self.layout = layout(cx.cat, &set, self.chain);
@@ -71,7 +71,7 @@ impl State {
     fn controls(&mut self, ui: &mut Ui, cx: &Ctx) {
         ui.horizontal_wrapped(|ui| {
             if self.chain && let Some(i) = self.focus {
-                ui.label(format!("Cadena de {}", cx.cat.tasks[i].name.get(cx.p.lang)));
+                ui.label(format!("Cadena de {}", &cx.cat.tasks[i].name.en));
                 if ui.button("Ver el árbol completo").clicked() {
                     (self.chain, self.dirty) = (false, true);
                 }
@@ -99,9 +99,9 @@ impl State {
             if ui.button("Centrar").clicked() {
                 (self.center, self.zoom) = (true, 1.0);
             }
-            for (n, c) in [("Completada", GREEN), ("Disponible", GOLD), ("Bloqueada", MUTED)] {
+            for (n, c) in [("Completada", GREEN), ("Disponible", ACCENT), ("Bloqueada", EDGE)] {
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                ui.painter().rect_filled(r, 2.0, c);
+                ui.painter().circle_filled(r.center(), 5.0, c);
                 ui.label(muted(n));
             }
             let extra = match self.layout.single {
@@ -148,7 +148,7 @@ impl State {
     fn canvas(&mut self, ui: &mut Ui, cx: &mut Ctx) {
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if self.layout.nodes.is_empty() {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Estas misiones no dependen unas de otras.", FontId::proportional(15.0), MUTED);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Estas misiones no dependen unas de otras.", medium(17.0), MUTED);
             return;
         }
         if std::mem::take(&mut self.center) {
@@ -175,9 +175,9 @@ impl State {
                 continue;
             }
             let lit = hot.is_some_and(|h| h == *a || h == *b);
-            let color = if lit { GOLD } else if cx.d.status[*a] == Status::Done { GREEN.gamma_multiply(0.6) } else { LINE };
+            let color = if lit { ICE } else if cx.d.status[*a] == Status::Done { GREEN.gamma_multiply(0.6) } else { EDGE.gamma_multiply(0.7) };
             let dx = vec2(((to.x - from.x) * 0.5).max(20.0 * z), 0.0);
-            p.add(epaint::CubicBezierShape::from_points_stroke([from, from + dx, to - dx, to], false, Color32::TRANSPARENT, Stroke::new(if lit { 2.0 } else { 1.3 }, color)));
+            p.add(epaint::CubicBezierShape::from_points_stroke([from, from + dx, to - dx, to], false, Color32::TRANSPARENT, Stroke::new(if lit { 2.5 } else { 1.6 }, color)));
         }
         for (i, _) in &self.layout.nodes {
             let b = pos[i];
@@ -187,18 +187,18 @@ impl State {
             let t = &cx.cat.tasks[*i];
             let (line, text) = match cx.d.status[*i] {
                 Status::Done => (GREEN, MUTED),
-                Status::Available => (GOLD, TEXT),
+                Status::Available => (ACCENT, TEXT),
                 Status::Failed => (RED, MUTED),
-                Status::Locked(_) => (LINE, MUTED),
+                Status::Locked(_) => (PANEL, MUTED),
             };
             let on = hot == Some(*i) || self.chain && self.focus == Some(*i);
-            p.rect(b, 3.0, if on { HOVER } else { PANEL }, Stroke::new(if on { 2.0 } else { 1.0 }, line), StrokeKind::Inside);
+            p.rect(b, 5.0 * z, if on { HOVER } else { PANEL }, Stroke::new(if on { 2.0 } else { 1.0 }, line), StrokeKind::Inside);
             if z < 0.45 {
                 continue;
             }
-            let face = Rect::from_min_size(b.min + vec2(5.0, 5.0) * z, Vec2::splat(34.0 * z));
+            let face = Rect::from_min_size(b.min + vec2(7.0, 7.0) * z, Vec2::splat(34.0 * z));
             paint(ui, cx.imgs, cx.cat.trader(&t.trader).map_or("", |t| &t.image), face, if text == MUTED { Color32::from_gray(130) } else { Color32::WHITE });
-            let mut job = text::LayoutJob::simple(t.name.get(cx.p.lang).to_owned(), FontId::proportional(13.0 * z), text, b.width() - 50.0 * z);
+            let mut job = text::LayoutJob::simple(t.name.en.replace("Part ", "Part\u{a0}"), medium(14.0 * z), text, b.width() - 50.0 * z);
             job.wrap.max_rows = 2;
             let g = p.layout_job(job);
             p.galley(pos2(face.right() + 6.0 * z, b.center().y - g.size().y / 2.0), g, text);

@@ -1,4 +1,4 @@
-//! Objetos que hay que guardar para misiones y hideout.
+//! Objetos que faltan para misiones y hideout, solo con su icono y la cantidad.
 use super::{Action, Ctx, quests::thousands, theme::*};
 use crate::{model::*, progress::*};
 use eframe::egui::*;
@@ -6,9 +6,11 @@ use eframe::egui::*;
 pub struct State {
     search: String,
     filter: NeedFilter,
-    hide_ready: bool,
+    show_ready: bool,
     only_fir: bool,
     money: bool,
+    /// Objeto con la ficha abierta: no desaparece al completarlo.
+    open: Option<String>,
 }
 
 impl Default for State {
@@ -16,57 +18,80 @@ impl Default for State {
         Self {
             search: String::new(),
             filter: NeedFilter { tasks: true, hideout: true, only_now: false },
-            hide_ready: false, only_fir: false, money: false,
+            show_ready: false, only_fir: false, money: false, open: None,
         }
     }
 }
 
-const ROW: f32 = 66.0;
+const TILE: f32 = 70.0;
+const GAP: f32 = 8.0;
 
 impl State {
     pub fn show(&mut self, ui: &mut Ui, cx: &mut Ctx) {
-        CentralPanel::default().frame(panel(BG, 14)).show(ui, |ui| {
+        CentralPanel::default().frame(panel(BG, 0).inner_margin(Margin { left: 20, right: 12, top: 16, bottom: 0 })).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(TextEdit::singleline(&mut self.search).hint_text("Buscar objeto").desired_width(260.0));
-                ui.checkbox(&mut self.filter.tasks, "Misiones");
-                ui.checkbox(&mut self.filter.hideout, "Hideout");
+                ui.add(TextEdit::singleline(&mut self.search).hint_text("Buscar objeto").desired_width(240.0));
+                ui.add_space(6.0);
+                for (on, what, name) in [(&mut self.filter.tasks, Mark::Quest, "Misiones"), (&mut self.filter.hideout, Mark::Hideout, "Hideout")] {
+                    ui.checkbox(on, name);
+                    symbol(ui, what);
+                    ui.add_space(8.0);
+                }
                 ui.separator();
                 ui.checkbox(&mut self.filter.only_now, "Solo lo que puedo hacer ya")
                     .on_hover_text("Misiones disponibles y el siguiente nivel de cada módulo");
                 ui.checkbox(&mut self.only_fir, "Solo encontrados en raid");
-                ui.checkbox(&mut self.hide_ready, "Ocultar los que ya tengo");
+                ui.checkbox(&mut self.show_ready, "Ver también los reunidos");
                 ui.checkbox(&mut self.money, "Incluir dinero");
             });
             ui.add_space(4.0);
-            let (needle, lang) = (fold(self.search.trim()), cx.lang());
-            let mut list: Vec<(Need, u32)> = needs(cx.cat, cx.p, cx.d, self.filter).into_iter().filter(|n| {
+            let needle = fold(self.search.trim());
+            let mut list: Vec<(Need, bool)> = needs(cx.cat, cx.p, cx.d, self.filter).into_iter().filter(|n| {
                 (self.money || !n.items.iter().any(|i| is_money(i)))
                     && (!self.only_fir || n.fir > 0)
                     && (needle.is_empty() || n.items.iter().filter_map(|i| cx.cat.items.get(i)).any(|i| i.name.matches(&needle)))
             }).map(|n| {
-                let (a, b) = n.missing(stock(cx, &n.key));
-                (n, a + b)
-            }).filter(|(_, m)| !self.hide_ready || *m > 0).collect();
-            list.sort_by_cached_key(|(n, m)| (*m == 0, n.items.len() > 1, fold(&label(cx.cat, n, lang))));
+                let ready = left(cx, &n) == 0;
+                (n, ready)
+            }).filter(|(n, ready)| !ready || self.show_ready || self.open.as_ref() == Some(&n.key)).collect();
+            list.sort_by_cached_key(|(n, ready)| (self.show_ready && *ready, n.items.len() > 1, fold(&label(cx.cat, n))));
 
-            let ready = list.iter().filter(|(_, m)| *m == 0).count();
-            ui.label(muted(format!("{} objetos distintos, {ready} ya reunidos", list.len())));
+            let count = list.iter().filter(|(_, ready)| !ready).count();
+            ui.horizontal(|ui| {
+                ui.label(muted(if count == 1 { "Falta 1 objeto.".into() } else { format!("Faltan {count} objetos distintos.") }));
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                tick(ui.painter(), rect.center(), 0.9, ICE);
+                ui.label(muted("Encontrado en raid"));
+            });
             if self.filter.hideout && cx.p.refs_builders && missing_costs(cx) > 0 {
                 ui.label(RichText::new(format!(
                     "Faltan por anotar los costes de Ref's Builders de {} niveles del hideout. Puedes añadirlos en la pestaña Hideout.", missing_costs(cx)
-                )).color(GOLD));
+                )).color(AMBER));
             }
             if list.is_empty() {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| ui.label("No falta ningún objeto con estos filtros."));
                 return;
             }
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW, list.len(), |ui, range| {
-                for (n, m) in &list[range] {
-                    row(ui, cx, n, *m == 0);
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+            let per = ((ui.available_width() - 14.0 + GAP) / (TILE + GAP)).floor().max(1.0) as usize;
+            // El hueco sobrante se reparte entre los iconos.
+            let gap = (ui.available_width() - 14.0 - TILE * per as f32) / (per as f32 - 1.0).max(1.0);
+            ui.spacing_mut().item_spacing.x = gap.clamp(GAP, 2.0 * GAP);
+            let mut open = None;
+            ScrollArea::vertical().id_salt("objetos").auto_shrink(false).show_rows(ui, TILE, list.len().div_ceil(per), |ui, range| {
+                for line in list.chunks(per).skip(range.start).take(range.len()) {
+                    ui.horizontal(|ui| {
+                        for (n, _) in line {
+                            if tile(ui, cx, n, "lista") {
+                                open = Some(n.key.clone());
+                            }
+                        }
+                    });
                 }
             });
+            self.open = open;
         });
     }
 }
@@ -81,53 +106,97 @@ fn stock(cx: &Ctx, key: &str) -> Stock {
     cx.p.stock.get(key).copied().unwrap_or_default()
 }
 
-fn label(cat: &Catalog, n: &Need, lang: Lang) -> String {
+/// Unidades que faltan por conseguir.
+fn left(cx: &Ctx, n: &Need) -> u32 {
+    let (fir, other) = n.missing(stock(cx, &n.key));
+    fir + other
+}
+
+fn label(cat: &Catalog, n: &Need) -> String {
     match n.items.as_slice() {
-        [one] => cat.item_name(one, lang).to_owned(),
-        many if many.len() <= 3 => many.iter().map(|i| cat.item_name(i, lang)).collect::<Vec<_>>().join(" o "),
-        many => format!("Cualquiera de {} objetos ({}…)", many.len(), cat.item_name(&many[0], lang)),
+        [one] => cat.item_name(one).to_owned(),
+        many if many.len() <= 3 => many.iter().map(|i| cat.item_name(i)).collect::<Vec<_>>().join(" o "),
+        many => format!("Cualquiera de {} objetos", many.len()),
     }
 }
 
-fn row(ui: &mut Ui, cx: &mut Ctx, n: &Need, ready: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-    ui.painter().rect_filled(rect, 3.0, PANEL);
-    if ready {
-        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3.0, ROW)), 0.0, GREEN);
+fn symbol(ui: &mut Ui, what: Mark) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+    mark(ui.painter(), rect.center(), 14.0, what);
+}
+
+/// Icono con lo que falta; al pulsarlo se abre su ficha. Devuelve si está abierta.
+pub fn tile(ui: &mut Ui, cx: &mut Ctx, n: &Need, place: &str) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::hover());
+    let r = ui.interact(rect, Id::unique(("objeto", place, &n.key)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let (name, left) = (label(cx.cat, n), left(cx, n));
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{name}, faltan {left}")));
+    let popup = Popup::from_toggle_button_response(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+    let open = popup.is_open();
+
+    let p = ui.painter().clone();
+    let fill = if open || r.hovered() { HOVER } else { PANEL };
+    if n.items.len() > 1 {
+        // Una segunda ficha detrás: sirve más de un objeto.
+        p.rect_filled(rect.translate(vec2(3.0, -3.0)), 5.0, LINE);
+        p.rect_stroke(rect, 5.0, Stroke::new(1.5, BG), StrokeKind::Outside);
     }
-    let pic = Rect::from_min_size(rect.min + vec2(12.0, 8.0), Vec2::splat(50.0));
-    paint(ui, cx.imgs, cx.cat.items.get(&n.items[0]).map_or("", |i| &i.icon), pic, Color32::WHITE);
+    p.rect_filled(rect, 5.0, fill);
+    paint(ui, cx.imgs, cx.cat.item_icon(&n.items[0]), rect.shrink(6.0), if left == 0 { Color32::from_white_alpha(110) } else { Color32::WHITE });
+    if open {
+        p.rect_stroke(rect, 5.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+    }
+    focus(ui, rect, &r, 5.0);
 
-    let split = rect.right() - 420.0;
-    let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(pic.right() + 12.0, rect.top() + 9.0), pos2(split - 10.0, rect.bottom()))));
-    c.spacing_mut().item_spacing.y = 2.0;
-    let lang = cx.lang();
-    c.add(Label::new(RichText::new(label(cx.cat, n, lang)).size(15.0).color(if ready { MUTED } else { TEXT })).truncate());
-    let src: Vec<String> = n.sources.iter().map(|(s, k, fir)| {
-        let name = match s {
-            Source::Task(i) => cx.cat.tasks[*i].name.get(lang).to_owned(),
-            Source::Station(i, l) => format!("{} {l}", cx.cat.stations[*i].name.get(lang)),
-        };
-        format!("{name} ({}{})", thousands(*k), if *fir { " en raid" } else { "" })
-    }).collect();
-    c.horizontal(|ui| {
-        ui.spacing_mut().interact_size.y = 20.0;
-        let r = ui.add(Label::new(muted(src.join(", "))).truncate().sense(Sense::click())).on_hover_text(src.join("\n"));
-        let first = n.sources.iter().find_map(|(s, ..)| if let Source::Task(i) = s { Some(*i) } else { None });
-        if let Some(i) = first && r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            cx.out.push(Action::Open(i));
+    // Para qué es, arriba a la izquierda.
+    let has = |quest: bool| n.sources.iter().any(|(s, ..)| matches!(s, Source::Task(_)) == quest);
+    let marks: Vec<Mark> = [(Mark::Quest, true), (Mark::Hideout, false)].into_iter().filter(|(_, q)| has(*q)).map(|m| m.0).collect();
+    if !marks.is_empty() {
+        let back = Rect::from_min_size(rect.min, vec2(4.0 + 17.0 * marks.len() as f32, 19.0));
+        p.rect_filled(back, CornerRadius { nw: 5, ne: 0, sw: 0, se: 5 }, DEEP);
+        for (k, m) in marks.into_iter().enumerate() {
+            mark(&p, back.min + vec2(10.5 + 17.0 * k as f32, 9.5), 12.0, m);
         }
-    });
+    }
 
+    // Lo que falta, abajo a la derecha.
+    if left == 0 {
+        let at = rect.right_bottom() - vec2(11.0, 11.0);
+        p.rect_filled(Rect::from_center_size(at, Vec2::splat(18.0)), 4.0, GREEN);
+        tick(&p, at, 0.8, DEEP);
+    } else {
+        let g = p.layout_no_wrap(short(left), bold(16.0), TEXT);
+        let fir = if n.fir > 0 { 15.0 } else { 0.0 };
+        let back = Rect::from_min_max(rect.max - vec2(g.size().x + fir + 11.0, 23.0), rect.max);
+        p.rect_filled(back, CornerRadius { nw: 5, ne: 0, sw: 0, se: 5 }, DEEP);
+        if n.fir > 0 {
+            tick(&p, back.left_center() + vec2(11.0, 0.0), 0.75, ICE);
+        }
+        p.galley(pos2(back.right() - 6.0 - g.size().x, back.center().y - g.size().y / 2.0), g, TEXT);
+    }
+
+    let frame = Frame::popup(ui.style()).fill(PANEL).stroke(Stroke::new(1.0, EDGE)).inner_margin(Margin::same(14));
+    popup.width(310.0).frame(frame).show(|ui| details(ui, cx, n, &name)).is_some()
+}
+
+fn details(ui: &mut Ui, cx: &mut Ctx, n: &Need, name: &str) {
+    ui.set_width(310.0);
+    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+    ui.add(Label::new(head(name, 19.0)).wrap());
+    if n.items.len() > 3 {
+        let mut names: Vec<&str> = n.items.iter().take(8).map(|i| cx.cat.item_name(i)).collect();
+        let more = format!("y {} más", n.items.len().saturating_sub(8));
+        if n.items.len() > 8 {
+            names.push(&more);
+        }
+        ui.add(Label::new(muted(names.join(", "))).wrap());
+    }
     let s = stock(cx, &n.key);
-    let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(split, rect.top() + 6.0), rect.max - vec2(8.0, 4.0))).layout(Layout::left_to_right(Align::Min)));
     let mut next = s;
-    c.push_id(&n.key, |ui| {
-        ui.allocate_ui(vec2(200.0, ROW), |ui| if n.fir > 0 {
+    ui.horizontal(|ui| {
+        if n.fir > 0 {
             counter(ui, "En raid", &mut next.fir, n.fir);
-        } else {
-            ui.add_space(200.0);
-        });
+        }
         if n.other > 0 {
             counter(ui, "Cualquiera", &mut next.other, n.other);
         }
@@ -135,17 +204,61 @@ fn row(ui: &mut Ui, cx: &mut Ctx, n: &Need, ready: bool) {
     if next != s {
         cx.out.push(Action::Stock(n.key.clone(), next));
     }
+    if !n.sources.is_empty() {
+        ui.add_space(2.0);
+        ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 22.0;
+            for (s, count, fir) in &n.sources {
+                ui.horizontal(|ui| {
+                    let (what, text, go) = match s {
+                        Source::Task(i) => (Mark::Quest, cx.cat.tasks[*i].name.en.clone(), Action::Open(*i)),
+                        Source::Station(i, l) => (Mark::Hideout, format!("{} {l}", cx.cat.stations[*i].name.en), Action::Module(*i)),
+                    };
+                    symbol(ui, what);
+                    ui.label(RichText::new(thousands(*count)).font(bold(15.0)));
+                    if *fir {
+                        let (rect, r) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        tick(ui.painter(), rect.center(), 0.75, ICE);
+                        r.on_hover_text("Encontrado en raid");
+                    }
+                    if ui.add(Link::new(text)).clicked() {
+                        cx.out.push(go);
+                        ui.close();
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// 1.500.000 no cabe en un icono: 1,5M.
+fn short(n: u32) -> String {
+    let cut = |n: f64, unit: &str| format!("{}{unit}", ((n * 10.0).round() / 10.0).to_string().replace('.', ","));
+    match n {
+        0..10_000 => thousands(n),
+        10_000..1_000_000 => cut((f64::from(n) / 1e3).floor(), "k"),
+        _ => cut(f64::from(n) / 1e6, "M"),
+    }
 }
 
 fn counter(ui: &mut Ui, name: &str, have: &mut u32, need: u32) {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 3.0;
         ui.push_id(name, |ui| {
-            let color = if *have >= need { GREEN } else { MUTED };
-            ui.label(RichText::new(format!("{name}: {} de {}", thousands(*have), thousands(need))).size(12.5).color(color));
+            let color = if *have >= need { GREEN } else { AMBER };
+            ui.label(RichText::new(format!("{name}: {} de {}", thousands(*have), thousands(need))).font(medium(14.0)).color(color));
             if let Some(v) = stepper(ui, *have, 99_999_999) {
                 *have = v;
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn big_amounts_fit_in_an_icon() {
+        let s = [7, 1_500, 25_900, 1_500_000, 2_000_000].map(super::short);
+        assert_eq!(s, ["7", "1.500", "25k", "1,5M", "2M"]);
+    }
 }

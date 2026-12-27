@@ -56,6 +56,72 @@ pub fn download(agent: &ureq::Agent, status: &dyn Fn(String)) -> Res<()> {
     Ok(())
 }
 
+/// Planos vectoriales de los mapas (the-hideout/tarkov-dev-svg-maps) y su encaje.
+const PLANS: &str = "https://raw.githubusercontent.com/the-hideout/tarkov-dev/main/src/data/maps.json";
+
+pub fn plans_dir() -> std::path::PathBuf {
+    store::cache().join("planos")
+}
+
+struct PlanSource {
+    slug: String,
+    url: String,
+    rotation: f32,
+    bounds: [(f32, f32); 2],
+}
+
+fn plan_sources() -> Vec<PlanSource> {
+    let Ok(bytes) = fs::read(plans_dir().join("indice.json")) else { return Vec::new() };
+    let all: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let corner = |v: &Value| Some((v[0].as_f64()? as f32, v[1].as_f64()? as f32));
+    all.as_array().into_iter().flatten().filter_map(|g| {
+        let m = arr(g, "maps").iter().find(|m| m["projection"] == "interactive" && m["svgPath"].is_string())?;
+        let b = if m["svgBounds"].is_array() { &m["svgBounds"] } else { &m["bounds"] };
+        Some(PlanSource {
+            slug: s(g, "normalizedName"),
+            url: s(m, "svgPath"),
+            rotation: m["coordinateRotation"].as_f64().unwrap_or(0.0) as f32,
+            bounds: [corner(&b[0])?, corner(&b[1])?],
+        })
+    }).collect()
+}
+
+/// Descarga `url` en `file` solo si ha cambiado.
+fn mirror(agent: &ureq::Agent, url: &str, file: &std::path::Path) -> Res<()> {
+    let tag = file.with_extension("etag");
+    let mut req = agent.get(url);
+    if file.exists() && let Ok(etag) = fs::read_to_string(&tag) {
+        req = req.header("If-None-Match", etag);
+    }
+    let mut res = req.call().map_err(|e| e.to_string())?;
+    match res.status().as_u16() {
+        304 => return Ok(()),
+        200 => {}
+        code => return Err(format!("error {code}")),
+    }
+    let etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let body = res.body_mut().with_config().limit(20 << 20).read_to_vec().map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&tag);
+    store::write(file, &body).map_err(|e| e.to_string())?;
+    if let Some(etag) = etag {
+        let _ = store::write(&tag, etag.as_bytes());
+    }
+    Ok(())
+}
+
+pub fn download_plans(agent: &ureq::Agent) -> Res<()> {
+    let dir = plans_dir();
+    let fail = |e| format!("No se han podido actualizar los planos de los mapas ({e})");
+    mirror(agent, PLANS, &dir.join("indice.json")).map_err(fail)?;
+    let all = plan_sources();
+    let results: Vec<Res<()>> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = all.iter()
+            .map(|p| scope.spawn(|| mirror(agent, &p.url, &dir.join(format!("{}.svg", p.slug))))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("fallo interno".into()))).collect()
+    });
+    results.into_iter().collect::<Res<()>>().map_err(fail)
+}
+
 #[derive(Deserialize)]
 struct Feed<T> {
     data: T,
@@ -101,6 +167,12 @@ struct RawItems {
 struct RawMap {
     name: String,
     normalized_name: String,
+    #[serde(default)]
+    raid_duration: Option<f64>,
+    #[serde(default)]
+    players: Option<String>,
+    #[serde(default)]
+    extracts: Vec<Value>,
 }
 #[derive(Deserialize)]
 struct RawMaps {
@@ -119,7 +191,7 @@ impl Built {
         let c = &mut self.catalog;
         let mut used: HashSet<&str> = [GP_COIN, LEGA].into();
         for t in &c.tasks {
-            used.extend(t.objectives.iter().flat_map(|o| o.items.iter().map(String::as_str)));
+            used.extend(t.objectives.iter().flat_map(|o| o.items.iter().chain(o.keys.iter().flatten()).map(String::as_str)));
             used.extend(t.rewards.items.iter().map(|(i, _)| i.as_str()));
         }
         for l in c.stations.iter().flat_map(|s| &s.levels) {
@@ -144,6 +216,24 @@ fn strings(v: &Value, k: &str) -> Vec<String> {
 }
 fn num(v: &Value, k: &str) -> u32 {
     v[k].as_f64().unwrap_or(0.0).max(0.0) as u32
+}
+
+fn point(v: &Value) -> Option<(f32, f32)> {
+    Some((v["x"].as_f64()? as f32, v["z"].as_f64()? as f32))
+}
+
+/// Dónde se hace un objetivo. Junta los puntos repetidos o casi iguales.
+fn spots(o: &Value, maps: &HashMap<&str, String>) -> Vec<Spot> {
+    let zones = arr(o, "zones").iter().map(|z| (&z["map"], &z["position"]));
+    let loose = arr(o, "possibleLocations").iter().flat_map(|l| arr(l, "positions").iter().map(move |p| (&l["map"], p)));
+    let mut out: Vec<Spot> = Vec::new();
+    for (map, at) in zones.chain(loose) {
+        let (Some(map), Some((x, z))) = (map.as_str().and_then(|m| maps.get(m)), point(at)) else { continue };
+        if !out.iter().any(|s| s.map == *map && (s.x - x).hypot(s.z - z) < 15.0) {
+            out.push(Spot { map: map.clone(), x, z });
+        }
+    }
+    out
 }
 
 /// Variantes del mismo mapa ("night-factory", "ground-zero-21") al mapa base.
@@ -206,13 +296,21 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
         let mut objectives = Vec::new();
         for o in arr(t, "objectives") {
             let kind = s(o, "type");
+            let mut items = strings(o, "items");
+            if kind == "mark" && items.is_empty() {
+                items.extend(o["markerItem"].as_str().map(str::to_owned));
+            }
             objectives.push(Objective {
                 id: s(o, "id"),
                 text: tt.get(o["description"].as_str().unwrap_or_default()),
                 count: num(o, "count").max(1),
                 optional: o["optional"].as_bool().unwrap_or(false),
                 maps: maps_of(o),
-                items: strings(o, "items"),
+                items,
+                keys: arr(o, "requiredKeys").iter().filter_map(Value::as_array)
+                    .map(|g| g.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect::<Vec<_>>())
+                    .filter(|g| !g.is_empty()).collect(),
+                spots: spots(o, &map_name),
                 fir: o["foundInRaid"].as_bool().unwrap_or(false),
                 kind,
             });
@@ -252,6 +350,7 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
             trader_levels,
             reputation,
             pool,
+            pool_side: None,
             prereqs: arr(t, "taskRequirements").iter()
                 .map(|r| Prereq { task: s(r, "task"), status: strings(r, "status"), faction: None }).collect(),
             talk_to: other.iter().filter(|o| o["type"] == "dialogue")
@@ -278,18 +377,14 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
         });
     }
 
-    // Las misiones de Jaeger o Ref no empiezan hasta que otra los desbloquea.
-    for (who, by, giver) in &unlocks {
-        for t in tasks.iter_mut().filter(|t| t.trader == *who && who != giver && t.prereqs.is_empty()) {
-            t.prereqs.push(Prereq { task: by.clone(), status: vec!["complete".into()], faction: None });
-        }
-    }
-
     let traders = traders_raw.values().map(|t| Trader {
         id: s(t, "id"),
         name: trt.get(t["name"].as_str().unwrap_or_default()).en,
         image: s(t, "imageLink"),
         max_level: arr(t, "levels").len() as u8,
+        opened_by: unlocks.iter().find(|(who, _, giver)| *who == s(t, "id") && who != giver)
+            .map(|(_, by, _)| Prereq { task: by.clone(), status: vec!["complete".into()], faction: None }),
+        story: None,
     }).collect();
 
     let pairs = |l: &Value, k: &str, who: &str| -> Vec<(String, u8)> {
@@ -315,7 +410,7 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
             stations: pairs(l, "stationLevelRequirements", "station"),
             traders: pairs(l, "traderRequirements", "trader"),
             skills: pairs(l, "skillRequirements", "skill").into_iter()
-                .map(|(k, n)| (ht.get(&k).es, n)).collect(),
+                .map(|(k, n)| (ht.get(&k).en, n)).collect(),
         }).collect(),
     }).collect();
 
@@ -328,11 +423,35 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
         (id, item)
     }).collect();
 
+    let plans = plan_sources();
+    let mut atlas: Vec<MapInfo> = maps_raw.values().filter(|m| base_map(&m.normalized_name, &slugs) == m.normalized_name).map(|m| {
+        let mut exits: Vec<Exit> = Vec::new();
+        for e in m.extracts.iter().filter(|e| e["faction"] == "pmc" || e["faction"] == "shared") {
+            let name = mt.get(e["name"].as_str().unwrap_or_default());
+            if let Some((x, z)) = point(&e["position"]) && !exits.iter().any(|e| e.name == name) {
+                exits.push(Exit { name, x, z });
+            }
+        }
+        let plan = plans.iter().find(|p| p.slug == m.normalized_name).and_then(|p| {
+            let svg = fs::read(plans_dir().join(format!("{}.svg", p.slug))).ok()?;
+            let key = format!("{}{}:{}", crate::images::PLAN, p.slug, store::hash(&String::from_utf8_lossy(&svg)));
+            Some(Plan::new(key, p.rotation, p.bounds[0], p.bounds[1]))
+        });
+        MapInfo {
+            name: mt.get(&m.name).en,
+            minutes: m.raid_duration.unwrap_or(0.0) as u32,
+            players: m.players.clone().unwrap_or_default(),
+            exits,
+            plan,
+        }
+    }).collect();
+    atlas.sort_by(|a, b| a.name.cmp(&b.name));
+
     let mut maps: Vec<String> = map_name.into_values().collect();
     maps.sort();
     maps.dedup();
     let catalog = Catalog {
-        version: CATALOG_VERSION, updated_at: now(), traders, maps, tasks, stations, ..Default::default()
+        version: CATALOG_VERSION, updated_at: now(), traders, maps, atlas, tasks, stations, ..Default::default()
     };
     Ok(Built { catalog, all_items })
 }

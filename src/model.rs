@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 /// Se incrementa al cambiar el formato para descartar catálogos antiguos en caché.
-pub const CATALOG_VERSION: u32 = 2;
+pub const CATALOG_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -57,6 +57,10 @@ pub struct Trader {
     pub name: String,
     pub image: String,
     pub max_level: u8,
+    /// Misión que da acceso a este comerciante.
+    pub opened_by: Option<Prereq>,
+    /// Capítulo de la historia que da acceso; el programa no puede comprobarlo.
+    pub story: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -92,6 +96,66 @@ pub struct Objective {
     pub maps: Vec<String>,
     pub items: Vec<String>,
     pub fir: bool,
+    /// Llaves necesarias; de cada grupo sirve cualquiera.
+    pub keys: Vec<Vec<String>>,
+    pub spots: Vec<Spot>,
+}
+
+/// Punto del mapa, en metros del juego.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Spot {
+    pub map: String,
+    pub x: f32,
+    pub z: f32,
+}
+
+/// Lo que hace falta saber de un mapa para preparar la raid.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+pub struct MapInfo {
+    pub name: String,
+    pub minutes: u32,
+    pub players: String,
+    /// Extracciones de PMC y compartidas.
+    pub exits: Vec<Exit>,
+    pub plan: Option<Plan>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Exit {
+    pub name: Text,
+    pub x: f32,
+    pub z: f32,
+}
+
+/// Plano dibujado y cómo se sitúan en él las coordenadas del juego.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Plan {
+    /// Clave de la imagen; cambia cuando cambia el dibujo.
+    pub key: String,
+    pub rotation: f32,
+    pub min: (f32, f32),
+    pub max: (f32, f32),
+}
+
+impl Plan {
+    pub fn new(key: String, rotation: f32, a: (f32, f32), b: (f32, f32)) -> Self {
+        let (p, q) = (turn(rotation, a), turn(rotation, b));
+        Self { key, rotation, min: (p.0.min(q.0), p.1.min(q.1)), max: (p.0.max(q.0), p.1.max(q.1)) }
+    }
+    /// Posición en el dibujo, de 0 a 1 en cada eje.
+    pub fn place(&self, x: f32, z: f32) -> (f32, f32) {
+        let p = turn(self.rotation, (x, z));
+        ((p.0 - self.min.0) / (self.max.0 - self.min.0), (p.1 - self.min.1) / (self.max.1 - self.min.1))
+    }
+    /// Ancho entre alto.
+    pub fn ratio(&self) -> f32 {
+        (self.max.0 - self.min.0) / (self.max.1 - self.min.1)
+    }
+}
+
+fn turn(degrees: f32, (x, z): (f32, f32)) -> (f32, f32) {
+    let (s, c) = degrees.to_radians().sin_cos();
+    (x * c - z * s, -(x * s + z * c))
 }
 
 impl Objective {
@@ -129,6 +193,8 @@ pub struct Task {
     pub reputation: Vec<RepReq>,
     /// Misiones del mismo comerciante y nivel que hay que completar antes.
     pub pool: Option<u32>,
+    /// Lo mismo cuando la cantidad depende de la facción: BEAR y USEC.
+    pub pool_side: Option<(u32, u32)>,
     pub prereqs: Vec<Prereq>,
     /// Basta con una de las previas.
     pub any_prereq: bool,
@@ -143,6 +209,16 @@ pub struct Task {
     pub rewards: Rewards,
     pub kappa: bool,
     pub seasonal: bool,
+}
+
+impl Task {
+    /// Misiones de su comerciante y nivel que hay que completar antes.
+    pub fn quota(&self, faction: &str) -> u32 {
+        match self.pool_side {
+            Some((bear, usec)) => if faction == "USEC" { usec } else { bear },
+            None => self.pool.unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -196,6 +272,7 @@ pub struct Catalog {
     pub updated_at: u64,
     pub traders: Vec<Trader>,
     pub maps: Vec<String>,
+    pub atlas: Vec<MapInfo>,
     pub tasks: Vec<Task>,
     pub items: BTreeMap<String, Item>,
     pub stations: Vec<Station>,
@@ -224,8 +301,12 @@ impl Catalog {
     pub fn trader_name<'a>(&'a self, id: &'a str) -> &'a str {
         self.trader(id).map_or("?", |t| &t.name)
     }
-    pub fn item_name<'a>(&'a self, id: &'a str, lang: Lang) -> &'a str {
-        self.items.get(id).map_or(id, |i| i.name.get(lang))
+    /// Los nombres se muestran siempre como en el juego en inglés.
+    pub fn item_name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.items.get(id).map_or(id, |i| &i.name.en)
+    }
+    pub fn item_icon(&self, id: &str) -> &str {
+        self.items.get(id).map_or("", |i| &i.icon)
     }
 }
 
@@ -246,4 +327,22 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let yoe = y - era * 400;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_places_game_coordinates() {
+        // Límites reales de Customs y Factory en tarkov.dev.
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+        let customs = Plan::new(String::new(), 180.0, (698.0, -307.0), (-372.0, 237.0));
+        assert!(near(customs.place(698.0, -307.0), (0.0, 0.0)));
+        assert!(near(customs.place(-372.0, 237.0), (1.0, 1.0)));
+        assert!(near(customs.place(181.0, 150.0), (0.483, 0.840)), "los dormitorios quedan abajo en el centro");
+        let factory = Plan::new(String::new(), 90.0, (77.0, -64.5), (-65.5, 67.4));
+        assert!(near(factory.place(77.0, 67.4), (0.0, 0.0)));
+        assert!((factory.ratio() - 0.926).abs() < 0.001);
+    }
 }

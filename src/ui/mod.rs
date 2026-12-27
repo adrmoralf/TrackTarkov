@@ -3,6 +3,7 @@ mod hideout;
 mod items;
 mod news;
 mod quests;
+mod raid;
 mod setup;
 mod theme;
 mod tree;
@@ -17,6 +18,7 @@ use theme::*;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
+    Raid,
     Quests,
     Items,
     Tree,
@@ -29,6 +31,9 @@ pub enum Action {
     Toggle(usize),
     Fail(usize),
     Objective(usize, usize, u32),
+    /// Objetivos hechos en la raid de ese mapa.
+    Here { task: usize, goals: Vec<usize>, map: String },
+    Map(String),
     Stock(String, Stock),
     Station { station: usize, level: u8, spend: bool },
     RefCost(String, (u32, u32)),
@@ -37,6 +42,9 @@ pub enum Action {
     Language(Lang),
     Open(usize),
     ShowInTree(usize),
+    Module(usize),
+    /// El jugador dice que cumple (o ya no) un requisito que no se puede comprobar.
+    Confirm(String, bool),
     Refresh,
     Setup,
 }
@@ -71,6 +79,7 @@ pub struct App {
     undo: Option<Progress>,
     imgs: Images,
     tab: Tab,
+    raid: raid::State,
     quests: quests::State,
     items: items::State,
     tree: tree::State,
@@ -101,7 +110,8 @@ impl App {
             wiki: sync::load_wiki(),
             undo: None,
             imgs: Images::new(ctx),
-            tab: Tab::Quests,
+            tab: Tab::Raid,
+            raid: Default::default(),
             quests: Default::default(),
             items: Default::default(),
             tree: Default::default(),
@@ -185,7 +195,8 @@ impl App {
 
     fn undo(&mut self) {
         if let Some(p) = self.undo.take() {
-            self.p = p;
+            let raid_map = std::mem::take(&mut self.p.raid_map);
+            self.p = Progress { raid_map, ..p };
             self.d = Derived::new(&self.cat, &self.p);
             self.report(self.p.save());
             self.toast = None;
@@ -194,12 +205,13 @@ impl App {
 
     fn apply(&mut self, actions: Vec<Action>, ctx: &egui::Context) {
         let before = self.p.clone();
+        let mut map = None;
         for a in actions {
             let cat = &self.cat;
             match a {
                 Action::Toggle(i) => {
                     let t = &cat.tasks[i];
-                    let name = t.name.get(self.p.lang).to_owned();
+                    let name = t.name.en.clone();
                     let text = if self.p.done.contains(&t.id) || self.p.failed.contains(&t.id) {
                         self.p.reopen(cat, &t.id);
                         format!("{name}: pendiente de nuevo")
@@ -216,17 +228,35 @@ impl App {
                     let id = cat.tasks[i].id.clone();
                     self.p.done.remove(&id);
                     self.p.failed.insert(id);
-                    let text = format!("{}: fallida", cat.tasks[i].name.get(self.p.lang));
+                    let text = format!("{}: fallida", &cat.tasks[i].name.en);
                     self.say(text, true);
                 }
                 Action::Objective(t, o, v) => self.p.set_objective(&cat.tasks[t].objectives[o], v),
+                Action::Here { task, goals, map } => {
+                    let t = &cat.tasks[task];
+                    for k in goals {
+                        self.p.set_objective(&t.objectives[k], t.objectives[k].count);
+                    }
+                    let name = &t.name.en;
+                    let left = t.objectives.iter().filter(|o| !o.optional && self.p.objective(o) < o.count).count();
+                    let text = match left {
+                        0 => {
+                            self.p.complete(cat, &t.id);
+                            format!("{name}: completada")
+                        }
+                        1 => format!("{name}: hecho en {map}. Queda 1 objetivo"),
+                        n => format!("{name}: hecho en {map}. Quedan {n} objetivos"),
+                    };
+                    self.say(text, true);
+                }
+                Action::Map(m) => map = Some(m),
                 Action::Stock(k, s) => {
                     if s == Stock::default() { self.p.stock.remove(&k); } else { self.p.stock.insert(k, s); }
                 }
                 Action::Station { station, level, spend } => {
                     let s = &cat.stations[station];
                     self.p.set_station(s, level, spend);
-                    let text = format!("{}: nivel {level}", s.name.get(self.p.lang));
+                    let text = format!("{}: nivel {level}", &s.name.en);
                     self.say(text, true);
                 }
                 Action::RefCost(id, c) => {
@@ -245,6 +275,13 @@ impl App {
                     self.tab = Tab::Tree;
                     self.tree.show(i);
                 }
+                Action::Module(i) => {
+                    self.tab = Tab::Hideout;
+                    self.hideout.select(i);
+                }
+                Action::Confirm(text, on) => {
+                    if on { self.p.confirmed.insert(text); } else { self.p.confirmed.remove(&text); }
+                }
                 Action::Refresh => self.refresh(ctx),
                 Action::Setup => self.setup = Some(setup::State::new(&self.p, true)),
             }
@@ -254,22 +291,26 @@ impl App {
             self.d = Derived::new(&self.cat, &self.p);
             self.report(self.p.save());
         }
+        // Cambiar de mapa no es algo que deshacer.
+        if let Some(m) = map && m != self.p.raid_map {
+            self.p.raid_map = m;
+            self.report(self.p.save());
+        }
     }
 
     fn header(&mut self, ui: &mut Ui, out: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            ui.label(head("TRACKTARKOV", 20.0).color(GOLD));
+        ui.horizontal_centered(|ui| {
+            ui.label(head("TrackTarkov", 20.0));
             ui.add_space(14.0);
-            let news = if self.unseen > 0 { format!("Novedades ({})", self.unseen) } else { "Novedades".into() };
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let news = if self.unseen > 0 { format!("Novedades {}", self.unseen) } else { "Novedades".into() };
             for (tab, name) in [
-                (Tab::Quests, "Misiones"), (Tab::Items, "Objetos"), (Tab::Tree, "Árbol"),
+                (Tab::Raid, "Raid"), (Tab::Quests, "Misiones"), (Tab::Items, "Objetos"), (Tab::Tree, "Árbol"),
                 (Tab::Hideout, "Hideout"), (Tab::News, news.as_str()),
             ] {
                 let on = self.tab == tab;
-                let r = ui.add(Button::new(head(name, 16.0).color(if on { GOLD } else { TEXT })).frame(false));
-                if on {
-                    ui.painter().hline(r.rect.x_range(), r.rect.bottom() + 5.0, Stroke::new(2.0, GOLD));
-                }
+                let text = RichText::new(name).font(medium(16.0)).color(if on { INK } else { MUTED });
+                let r = ui.add(Button::new(text).fill(if on { ACCENT } else { DEEP }).stroke(Stroke::NONE));
                 if r.clicked() {
                     self.tab = tab;
                     if tab == Tab::News {
@@ -278,25 +319,27 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                quiet(ui);
                 if ui.button("Personaje").clicked() {
                     out.push(Action::Setup);
                 }
                 let (now, other) = if self.p.lang == Lang::Es { ("ES", Lang::En) } else { ("EN", Lang::Es) };
-                if ui.button(now).on_hover_text("Idioma de misiones y objetos").clicked() {
+                if ui.button(now).on_hover_text("Idioma de las explicaciones de las misiones").clicked() {
                     out.push(Action::Language(other));
                 }
                 let mut level = self.p.level;
-                if ui.add(DragValue::new(&mut level).range(1..=79).speed(0.1).prefix("Nivel ").update_while_editing(false)).changed() {
+                let drag = DragValue::new(&mut level).range(1..=79).speed(0.1).prefix("Nivel  ").update_while_editing(false);
+                if ui.add(drag).on_hover_text("Tu nivel. Arrastra o haz clic para escribirlo.").changed() {
                     out.push(Action::Level(level));
                 }
                 if self.job.is_some() {
-                    ui.label(muted(&self.status));
-                    ui.add(Spinner::new().size(14.0).color(GOLD));
+                    ui.add(Label::new(muted(&self.status)).truncate());
+                    ui.add(Spinner::new().size(16.0).color(ICE));
                 } else {
-                    if ui.button("Actualizar").clicked() {
+                    if ui.button("Actualizar").on_hover_text(format!("Datos de {}", ago(self.cat.updated_at))).clicked() {
                         out.push(Action::Refresh);
                     }
-                    ui.label(muted(format!("Datos de {}", ago(self.cat.updated_at))));
                 }
             });
         });
@@ -305,7 +348,7 @@ impl App {
     fn season_strip(&self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if let Some(s) = &self.cat.season {
-                ui.label(RichText::new(format!("Temporada {}: {}", s.number, s.name)).size(13.0));
+                ui.label(RichText::new(format!("Temporada {}: {}", s.number, s.name)).font(medium(15.0)));
                 if let Some(end) = s.end {
                     let left = end - today();
                     ui.label(muted(match left {
@@ -328,8 +371,8 @@ impl App {
             ] {
                 if b > 0 {
                     ui.label(muted(name));
-                    bar(ui, 90.0, a, b);
-                    ui.label(RichText::new(format!("{a}/{b}")).size(13.0));
+                    bar(ui, 120.0, a, b);
+                    ui.label(RichText::new(format!("{a}/{b}")).font(medium(14.5)));
                     ui.add_space(10.0);
                 }
             }
@@ -348,6 +391,7 @@ pub fn ago(t: u64) -> String {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        fit(ctx);
         self.poll(ctx);
         let typing = ctx.memory(|m| m.focused().is_some());
         if !typing && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
@@ -363,15 +407,14 @@ impl eframe::App for App {
             self.show_setup(ui);
             return;
         }
-        Panel::top("cabecera").frame(panel(PANEL, 10)).show(ui, |ui| {
-            self.header(ui, &mut out);
-            if !self.cat.tasks.is_empty() {
-                ui.add_space(4.0);
-                self.season_strip(ui);
-            }
-        });
+        Panel::top("cabecera").exact_size(54.0).show_separator_line(false)
+            .frame(Frame::new().fill(DEEP).inner_margin(Margin { left: 26, right: 16, top: 0, bottom: 0 })).show(ui, |ui| self.header(ui, &mut out));
+        if !self.cat.tasks.is_empty() && matches!(self.tab, Tab::Quests | Tab::Tree) {
+            Panel::top("marcha").show_separator_line(false)
+                .frame(Frame::new().fill(BG).inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 2 })).show(ui, |ui| self.season_strip(ui));
+        }
         if let Some(e) = self.error.clone() {
-            Panel::top("error").frame(panel(Color32::from_rgb(58, 32, 27), 8)).show(ui, |ui| {
+            Panel::top("error").frame(panel(Color32::from_rgb(82, 40, 42), 10)).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(e);
                     if ui.button("Cerrar").clicked() {
@@ -382,12 +425,30 @@ impl eframe::App for App {
         }
         let new_season = self.cat.season.as_ref().filter(|s| self.p.setup_done && s.number > self.p.season && self.p.season > 0);
         if let Some(s) = new_season {
-            Panel::top("temporada").frame(panel(Color32::from_rgb(58, 50, 32), 8)).show(ui, |ui| {
+            Panel::top("temporada").frame(panel(HOVER, 10)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(format!("Ha empezado la temporada {}: {}. Tu progreso sigue siendo el de la temporada {}.", s.number, s.name, self.p.season));
                     if ui.button("Empezar temporada nueva").clicked() {
                         out.push(Action::Setup);
                     }
+                });
+            });
+        }
+
+        let unasked = self.p.unasked(&self.cat);
+        if !unasked.is_empty() && matches!(self.tab, Tab::Raid | Tab::Quests | Tab::Tree) {
+            Panel::top("accesos").show_separator_line(false).frame(Frame::new().fill(HOVER).inner_margin(Margin::symmetric(20, 9))).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("¿Qué comerciantes tienes ya?").font(medium(15.5)));
+                    for t in &unasked {
+                        if ui.button(&t.name).clicked() {
+                            out.push(Action::Loyalty(t.id.clone(), 1));
+                        }
+                    }
+                    if ui.button("Ninguno más").clicked() {
+                        out.extend(unasked.iter().map(|t| Action::Loyalty(t.id.clone(), 0)));
+                    }
+                    ui.label(muted("Los abre la historia. Hasta entonces, sus misiones salen bloqueadas."));
                 });
             });
         }
@@ -414,6 +475,7 @@ impl eframe::App for App {
                 cat: &self.cat, p: &self.p, d: &self.d, wiki: &self.wiki, imgs: &mut self.imgs, out: &mut out,
             };
             match self.tab {
+                Tab::Raid => self.raid.show(ui, &mut cx),
                 Tab::Quests => self.quests.show(ui, &mut cx),
                 Tab::Items => self.items.show(ui, &mut cx),
                 Tab::Tree => self.tree.ui(ui, &mut cx),
@@ -436,10 +498,12 @@ impl App {
         }
         ctx.request_repaint_after(t.until - now);
         let mut undo = false;
-        Area::new(Id::unique("aviso")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -18.0)).order(Order::Foreground).show(ctx, |ui| {
-            Frame::new().fill(RAISED).stroke(Stroke::new(1.0, GOLD)).corner_radius(4).inner_margin(10).show(ui, |ui| {
+        // En la raid se pone por encima de la franja de equipo.
+        let up = if self.tab == Tab::Raid && self.setup.is_none() { 190.0 } else { 18.0 };
+        Area::new(Id::unique("aviso")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -up)).order(Order::Foreground).show(ctx, |ui| {
+            Frame::new().fill(TEXT).corner_radius(6).inner_margin(Margin::symmetric(16, 9)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(&t.text);
+                    ui.label(RichText::new(&t.text).font(medium(16.0)).color(DEEP));
                     undo = t.undo && self.undo.is_some() && ui.button("Deshacer").clicked();
                 });
             });
@@ -451,7 +515,7 @@ impl App {
 
     fn show_setup(&mut self, ui: &mut Ui) {
         let Some(s) = &mut self.setup else { return };
-        match s.show(ui, &self.cat, &mut self.imgs, self.p.lang) {
+        match s.show(ui, &self.cat, &mut self.imgs) {
             setup::Result::Open => {}
             setup::Result::Cancel => self.setup = None,
             setup::Result::Save => {
@@ -501,7 +565,7 @@ pub fn reason(cat: &Catalog, b: &Block, lang: Lang) -> String {
         Block::Pool { trader, ll, have, need } =>
             format!("{have}/{need} misiones de {} NL{ll}", cat.trader_name(trader)),
         Block::Task(i, s) => {
-            let name = cat.tasks[*i].name.get(lang);
+            let name = &cat.tasks[*i].name.en;
             match s.as_str() {
                 "active" => format!("Tener activa {name}"),
                 "failed" => format!("Haber fallado {name}"),
@@ -509,11 +573,44 @@ pub fn reason(cat: &Catalog, b: &Block, lang: Lang) -> String {
             }
         }
         Block::AnyTask(v) => {
-            let names: Vec<_> = v.iter().map(|i| cat.tasks[*i].name.get(lang)).collect();
+            let names: Vec<_> = v.iter().map(|i| cat.tasks[*i].name.en.as_str()).collect();
             format!("Una de estas: {}", names.join(", "))
         }
         Block::Prestige => "Requiere prestigio".into(),
+        Block::Trader(t) => format!("Acceso a {}", cat.trader_name(t)),
+        Block::Confirm(text) => condition(text, lang),
     }
+}
+
+/// Requisitos de la wiki, que solo están en inglés.
+pub fn condition(text: &str, lang: Lang) -> String {
+    if lang == Lang::En {
+        return text.to_owned();
+    }
+    if let Some(n) = text.strip_prefix("Scav karma of at least ") {
+        return format!("Karma de Scav de {n} o más");
+    }
+    if let Some(n) = text.strip_prefix("Scav karma of ") {
+        return format!("Karma de Scav de {n} o menos");
+    }
+    if let Some(when) = text.strip_prefix("Getting the Digital secure DSP radio transmitter decoded the ") {
+        let when = match when {
+            "first time" => "primera",
+            "second time" => "segunda",
+            "third time" => "tercera",
+            _ => return text.to_owned(),
+        };
+        return format!("Descodificar el Digital secure DSP radio transmitter por {when} vez");
+    }
+    let known = [
+        ("This quest is only available to buyers of the \"Edge of Darkness\"", "Tener la edición Edge of Darkness del juego"),
+        ("Talk to the scientist on level 1", "Hablar con el científico del nivel 1 por el interfono"),
+        ("Reach the damaged door on level 3", "Llegar a la puerta dañada del nivel 3"),
+        ("Hand over the hard drives from compartment C-1", "Entregar a Mechanic los discos duros del compartimento C-1 de Icebreaker, en la historia Boreas"),
+        ("Tell Mechanic that you found transport", "Decirle a Mechanic que has encontrado transporte al rompehielos, en la historia Boreas"),
+        ("Ask Mechanic about the possibility of working with Lightkeeper", "Preguntar a Mechanic si se puede trabajar con Lightkeeper tras saber lo de Terminal, en la historia Tour"),
+    ];
+    known.iter().find(|(en, _)| text.starts_with(en)).map_or(text, |(_, es)| es).to_owned()
 }
 
 pub fn guide(wiki: &Wiki, title: &str) -> Vec<wiki::Block> {

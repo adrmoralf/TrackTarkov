@@ -15,6 +15,9 @@ pub struct Images {
     done: Receiver<(String, Option<ColorImage>)>,
 }
 
+/// Prefijo de los planos: `plano:<mapa>:<huella>`.
+pub const PLAN: &str = "plano:";
+
 /// Clave de una imagen de la wiki por nombre de archivo.
 pub fn wiki_key(file: &str) -> String {
     format!("wiki:{file}")
@@ -71,6 +74,10 @@ impl Images {
 }
 
 fn load(agent: &ureq::Agent, key: &str) -> Option<ColorImage> {
+    if let Some(rest) = key.strip_prefix(PLAN) {
+        let slug = rest.split(':').next()?;
+        return plan(&fs::read_to_string(tarkovdev::plans_dir().join(format!("{slug}.svg"))).ok()?);
+    }
     let path = store::cache().join("img").join(store::hash(key));
     if let Some(img) = fs::read(&path).ok().and_then(|b| decode(&b)) {
         return Some(img);
@@ -87,6 +94,35 @@ fn load(agent: &ureq::Agent, key: &str) -> Option<ColorImage> {
     let img = decode(&bytes)?;
     let _ = store::write(&path, &bytes);
     Some(img)
+}
+
+/// Colores propios para los planos; solo se dibuja la planta principal.
+const PLAN_CSS: &str = "\
+.land{fill:#1f2c3d}.trees{fill:#1a2636}.water{fill:#355272}.cement{fill:#2c3c50}.building{fill:#0d131c}\
+.floor,.structure{fill:#33455b}.tarmac,.plane,.misc,.chopper{fill:#40536a}.gravel,.wood{fill:#293a4e}\
+.rock{fill:#2b3b4f}.locked{fill:#141d2a}.stairs{fill:#4a5e77}.wall{fill:#0d131c}#Ground_Floor .floor{fill:#28384c}\
+.map_border{fill:none;stroke:#0d131c;stroke-width:2}.fence{fill:none;stroke:#4f647d;stroke-width:1}\
+.road_tarmac{fill:none;stroke:#8398b0}.road_gravel{fill:none;stroke:#4a5e77}\
+.road_small{stroke-width:4}.road_medium{stroke-width:6}.road_large{stroke-width:9}\
+.railroad{fill:none;stroke:#5d738d;stroke-width:2.2;stroke-dasharray:6}.powerline{fill:none;stroke:none}\
+.danger,.danger_small{fill:#e6988e;fill-opacity:.16;stroke:none}\
+#Underground_Level,#Second_Floor,#Third_Floor,#Fourth_Floor,#Fifth_Floor,#Basement,#Bunkers{display:none}";
+
+fn plan(svg: &str) -> Option<ColorImage> {
+    use resvg::{tiny_skia, usvg};
+    let styles = regex::Regex::new(r"(?s)<style\b.*?</style>").ok()?;
+    let clean = styles.replace_all(svg, "");
+    let open = clean.find("<svg")?;
+    let at = open + clean[open..].find('>')? + 1;
+    let svg = format!("{}<style>{PLAN_CSS}</style>{}", &clean[..at], &clean[at..]);
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
+    let size = tree.size();
+    // 2048 es el lado que admite cualquier tarjeta gráfica.
+    let k = 2048.0 / size.width().max(size.height());
+    let (w, h) = ((size.width() * k) as u32, (size.height() * k) as u32);
+    let mut out = tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut out.as_mut());
+    Some(ColorImage::from_rgba_premultiplied([w as usize, h as usize], out.data()))
 }
 
 fn decode(bytes: &[u8]) -> Option<ColorImage> {

@@ -1,5 +1,5 @@
 //! Lista de misiones con filtros y panel de detalle.
-use super::{Action, Ctx, guide, reason, theme::*, wiki_url};
+use super::{Action, Ctx, condition, guide, reason, theme::*, wiki_url};
 use crate::{images::wiki_key, model::*, progress::*, wiki::Block as Guide};
 use eframe::egui::*;
 
@@ -33,7 +33,7 @@ pub struct State {
     scroll_to: bool,
 }
 
-const ROW: f32 = 58.0;
+const ROW: f32 = 64.0;
 
 impl State {
     /// Abre una misión desde otra vista, quitando los filtros que la ocultarían.
@@ -42,12 +42,12 @@ impl State {
     }
 
     pub fn show(&mut self, ui: &mut Ui, cx: &mut Ctx) {
-        Panel::left("comerciantes").exact_size(226.0).resizable(false).frame(panel(PANEL, 8))
+        Panel::left("comerciantes").exact_size(248.0).resizable(false).show_separator_line(false).frame(panel(BG, 0).inner_margin(Margin { left: 18, right: 0, top: 12, bottom: 16 }))
             .show(ui, |ui| self.traders(ui, cx));
         let w = ui.available_width();
-        Panel::right("detalle").default_size(w * 0.56).size_range(380.0..=w - 340.0).frame(panel(BG, 0))
+        Panel::right("detalle").default_size(w * 0.56).size_range(400.0..=w - 360.0).show_separator_line(false).frame(panel(BG, 0).inner_margin(Margin { left: 0, right: 18, top: 12, bottom: 16 }))
             .show(ui, |ui| self.detail(ui, cx));
-        CentralPanel::default().frame(panel(BG, 10)).show(ui, |ui| self.list(ui, cx));
+        CentralPanel::default().frame(panel(BG, 0).inner_margin(Margin { left: 16, right: 16, top: 12, bottom: 0 })).show(ui, |ui| self.list(ui, cx));
     }
 
     fn traders(&mut self, ui: &mut Ui, cx: &mut Ctx) {
@@ -57,9 +57,9 @@ impl State {
                 .fold((0, 0), |(a, b), (i, _)| (a + usize::from(cx.d.status[i] == Status::Done), b + 1))
         };
         ScrollArea::vertical().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
             let (a, b) = count(None);
-            let r = ui.add_sized([ui.available_width(), 32.0], Button::selectable(self.trader.is_none(), format!("Todos  {a}/{b}")));
+            let r = ui.add_sized([ui.available_width(), 36.0], Button::selectable(self.trader.is_none(), format!("Todos  {a}/{b}")).fill(if self.trader.is_none() { ACCENT } else { PANEL }));
             if r.clicked() {
                 self.trader = None;
             }
@@ -69,27 +69,40 @@ impl State {
                     continue;
                 }
                 let on = self.trader.as_ref() == Some(&t.id);
-                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+                let closed = cx.d.closed.contains(&t.id);
+                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
                 r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &t.name));
-                let fill = if on { Color32::from_rgb(58, 52, 37) } else if r.hovered() { HOVER } else { PANEL };
-                ui.painter().rect_filled(rect, 3.0, fill);
-                let face = Rect::from_min_size(rect.min + vec2(4.0, 4.0), Vec2::splat(42.0));
-                paint(ui, cx.imgs, &t.image, face, Color32::WHITE);
-                let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(face.right() + 8.0, rect.top() + 4.0), rect.max - vec2(4.0, 2.0))));
+                row_fill(ui, rect, &r, on);
+                let face = Rect::from_min_size(rect.min + vec2(8.0, 8.0), Vec2::splat(42.0));
+                paint(ui, cx.imgs, &t.image, face, if closed { Color32::from_gray(110) } else { Color32::WHITE });
+                let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(face.right() + 10.0, rect.top() + 3.0), rect.max - vec2(8.0, 2.0))));
                 c.spacing_mut().item_spacing.y = 1.0;
-                c.label(head(&t.name, 15.0).color(if on { GOLD } else { TEXT }));
+                c.label(RichText::new(&t.name).font(medium(16.0)).color(if closed { MUTED } else { TEXT }));
                 c.horizontal(|ui| {
-                    ui.label(muted(format!("{a}/{b}")));
-                    if t.max_level > 1 {
+                    ui.label(RichText::new(format!("{a}/{b}")).size(14.0).color(MUTED));
+                    if closed {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().button_padding = vec2(8.0, 0.0);
+                            ui.spacing_mut().interact_size.y = 23.0;
+                            let b = Button::new(RichText::new("Ya lo tengo").font(medium(13.5)).color(MUTED)).fill(DEEP).stroke(Stroke::NONE).corner_radius(4);
+                            if ui.add(b).on_hover_text(format!("{} se abre con la historia", t.name)).clicked() {
+                                cx.out.push(Action::Loyalty(t.id.clone(), 1));
+                            }
+                        });
+                    } else if t.max_level > 1 {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            ui.spacing_mut().button_padding = vec2(5.0, 0.0);
-                            ui.spacing_mut().interact_size.y = 20.0;
+                            ui.spacing_mut().button_padding = vec2(7.0, 0.0);
+                            ui.spacing_mut().interact_size.y = 23.0;
                             for n in (1..=t.max_level).rev() {
                                 let lit = n <= cx.p.ll(&t.id);
-                                let b = Button::new(RichText::new(n.to_string()).size(12.0).color(if lit { GOLD } else { MUTED }));
-                                if ui.add(b).on_hover_text(format!("Tu nivel de lealtad con {}: {n}", t.name)).clicked() {
-                                    cx.out.push(Action::Loyalty(t.id.clone(), n));
+                                let b = Button::new(RichText::new(n.to_string()).font(medium(13.5)).color(if lit { INK } else { MUTED }))
+                                    .fill(if lit { ACCENT } else { DEEP }).stroke(Stroke::NONE).corner_radius(4);
+                                // Volver a pulsar el 1 quita el acceso a quien se abre con la historia.
+                                let close = n == 1 && t.story.is_some() && cx.p.ll(&t.id) == 1;
+                                let hint = if close { "Pulsa para marcar que aún no tienes acceso".into() } else { format!("Tu nivel de lealtad con {}: {n}", t.name) };
+                                if ui.add(b).on_hover_text(hint).clicked() {
+                                    cx.out.push(Action::Loyalty(t.id.clone(), if close { 0 } else { n }));
                                 }
                             }
                         });
@@ -151,7 +164,7 @@ impl State {
         let order = |t: &str| cx.cat.traders.iter().position(|x| x.id == t).unwrap_or(99);
         rows.sort_by_cached_key(|&i| {
             let t = &cx.cat.tasks[i];
-            (!t.seasonal, order(&t.trader), t.ll, t.player_level, t.name.get(cx.lang()).to_owned())
+            (!t.seasonal, order(&t.trader), t.ll, t.player_level, t.name.en.clone())
         });
 
         ui.label(muted(if rows.len() == 1 { "1 misión".into() } else { format!("{} misiones", rows.len()) }));
@@ -166,10 +179,10 @@ impl State {
             return;
         }
         let target = std::mem::take(&mut self.scroll_to).then(|| rows.iter().position(|i| Some(*i) == self.selected)).flatten();
-        ui.spacing_mut().item_spacing.y = 4.0;
-        ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW, rows.len(), |ui, range| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ScrollArea::vertical().id_salt("misiones").auto_shrink(false).show_rows(ui, ROW, rows.len(), |ui, range| {
             if let Some(n) = target {
-                let y = ui.min_rect().top() + (n as f32 - range.start as f32) * (ROW + 4.0);
+                let y = ui.min_rect().top() + (n as f32 - range.start as f32) * (ROW + 3.0);
                 let row = Rect::from_min_size(pos2(ui.min_rect().left(), y), vec2(1.0, ROW));
                 ui.scroll_to_rect_animation(row, Some(Align::Center), style::ScrollAnimation::none());
             }
@@ -183,21 +196,20 @@ impl State {
         let (t, s) = (&cx.cat.tasks[i], &cx.d.status[i]);
         let on = self.selected == Some(i);
         let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-        r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, t.name.get(cx.p.lang)));
-        let fill = if on { Color32::from_rgb(58, 52, 37) } else if r.hovered() { HOVER } else { PANEL };
-        ui.painter().rect_filled(rect, 3.0, fill);
+        r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &t.name.en));
+        row_fill(ui, rect, &r, on);
         if r.clicked() {
             self.selected = Some(i);
         }
-        let check = Rect::from_center_size(rect.left_center() + vec2(22.0, 0.0), Vec2::splat(22.0));
+        let check = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), Vec2::splat(22.0));
         if checkbox(ui, check, s, Id::unique(("marcar", &t.id))).clicked() {
             cx.out.push(Action::Toggle(i));
         }
-        let face = Rect::from_min_size(rect.min + vec2(42.0, 9.0), Vec2::splat(40.0));
+        let face = Rect::from_min_size(rect.min + vec2(50.0, 11.0), Vec2::splat(42.0));
         let image = cx.cat.trader(&t.trader).map_or("", |t| &t.image);
         let dim = !matches!(s, Status::Available);
         paint(ui, cx.imgs, image, face, if dim { Color32::from_gray(130) } else { Color32::WHITE });
-        let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(face.right() + 10.0, rect.top() + 7.0), rect.max - vec2(8.0, 4.0))));
+        let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(face.right() + 12.0, rect.top() + 6.0), rect.max - vec2(12.0, 4.0))));
         c.spacing_mut().item_spacing.y = 2.0;
         let color = match s {
             Status::Available => TEXT,
@@ -210,9 +222,9 @@ impl State {
                 tag(ui, "Temporada", BLUE);
             }
             if t.kappa {
-                tag(ui, "Kappa", GOLD);
+                tag(ui, "Kappa", ICE);
             }
-            ui.add(Label::new(RichText::new(t.name.get(cx.lang())).size(15.0).color(color)).truncate());
+            ui.add(Label::new(RichText::new(&t.name.en).font(medium(16.0)).color(color)).truncate());
         });
         let info = match s {
             Status::Locked(b) => b.first().map_or("Bloqueada".into(), |x| {
@@ -222,7 +234,7 @@ impl State {
             Status::Failed => "Fallida".into(),
             _ => maps_label(t),
         };
-        c.add(Label::new(muted(info)).truncate());
+        c.add(Label::new(RichText::new(info).size(14.0).color(MUTED)).truncate());
     }
 
     fn detail(&mut self, ui: &mut Ui, cx: &mut Ctx) {
@@ -234,7 +246,7 @@ impl State {
             self.guide = Some((i, guide(cx.wiki, &cx.cat.tasks[i].wiki_title)));
         }
         ScrollArea::vertical().id_salt(("detalle", i)).auto_shrink(false).show(ui, |ui| {
-            Frame::new().inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
+            card(DEEP, 24).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.body(ui, cx, i);
             });
@@ -243,13 +255,9 @@ impl State {
 
     fn body(&mut self, ui: &mut Ui, cx: &mut Ctx, i: usize) {
         let (t, s, lang) = (&cx.cat.tasks[i], &cx.d.status[i], cx.lang());
-        ui.add(Label::new(head(t.name.get(lang), 27.0)).wrap());
-        let other = if lang == Lang::Es { &t.name.en } else { &t.name.es };
-        if other != t.name.get(lang) {
-            ui.label(muted(other));
-        }
+        ui.add(Label::new(head(&t.name.en, 32.0)).wrap());
         ui.horizontal_wrapped(|ui| {
-            tag(ui, &format!("{} NL{}", cx.cat.trader_name(&t.trader), t.ll), GOLD);
+            tag(ui, &format!("{} NL{}", cx.cat.trader_name(&t.trader), t.ll), TEXT);
             tag(ui, &maps_label(t), MUTED);
             if let Some(f) = &t.faction {
                 tag(ui, &format!("Solo {f}"), MUTED);
@@ -258,7 +266,7 @@ impl State {
                 tag(ui, "Exclusiva de temporada", BLUE);
             }
             if t.kappa {
-                tag(ui, "Necesaria para Kappa", GOLD);
+                tag(ui, "Necesaria para Kappa", ICE);
             }
         });
         ui.add_space(4.0);
@@ -287,13 +295,14 @@ impl State {
         });
 
         let mut needs: Vec<(String, Option<usize>)> = Vec::new();
+        let mut shut = false;
         if let Status::Locked(b) = s {
-            needs.extend(b.iter().map(|b| (reason(cx.cat, b, lang), if let Block::Task(j, _) = b { Some(*j) } else { None })));
+            shut = b.iter().any(|b| matches!(b, Block::Trader(_)));
+            needs.extend(b.iter().filter(|b| !matches!(b, Block::Confirm(_))).map(|b| (reason(cx.cat, b, lang), if let Block::Task(j, _) = b { Some(*j) } else { None })));
         }
-        let mut notes: Vec<String> = t.talk_to.iter().map(|x| format!("Habla antes con {}", cx.cat.trader_name(x))).collect();
-        notes.extend(t.reputation.iter().map(|r| format!("Reputación con {} {} {}", cx.cat.trader_name(&r.trader), r.op, r.value)));
-        notes.extend(t.notes.iter().cloned());
-        if !needs.is_empty() || (!notes.is_empty() && *s != Status::Done) {
+        let checks = if matches!(s, Status::Available | Status::Locked(_)) { conditions(cx.cat, t) } else { Vec::new() };
+        let notes: Vec<String> = t.talk_to.iter().map(|x| format!("Habla antes con {}", cx.cat.trader_name(x))).collect();
+        if !needs.is_empty() || !checks.is_empty() || (!notes.is_empty() && *s != Status::Done) {
             title(ui, "Para desbloquearla");
             for (n, link) in needs {
                 match link {
@@ -305,6 +314,15 @@ impl State {
                     None => {
                         ui.label(n);
                     }
+                }
+            }
+            if shut && ui.button(format!("Ya tengo acceso a {}", cx.cat.trader_name(&t.trader))).clicked() {
+                cx.out.push(Action::Loyalty(t.trader.clone(), 1));
+            }
+            for c in checks {
+                let mut on = cx.p.confirmed.contains(&c);
+                if ui.checkbox(&mut on, condition(&c, lang)).on_hover_text("Márcalo cuando lo cumplas; el programa no puede comprobarlo").changed() {
+                    cx.out.push(Action::Confirm(c, on));
                 }
             }
             for n in notes {
@@ -333,7 +351,7 @@ impl State {
         for (id, n) in &r.items {
             ui.horizontal(|ui| {
                 icon(ui, cx.imgs, cx.cat.items.get(id).map_or("", |i| &i.icon), 28.0);
-                ui.add(Label::new(format!("{} × {}", thousands(*n), cx.cat.item_name(id, lang))).truncate());
+                ui.add(Label::new(format!("{} × {}", thousands(*n), cx.cat.item_name(id))).truncate());
             });
         }
 
@@ -341,7 +359,7 @@ impl State {
         if !after.is_empty() {
             title(ui, "Lleva a");
             for &j in after.iter().filter(|j| cx.d.visible[**j]) {
-                if ui.link(cx.cat.tasks[j].name.get(lang)).clicked() {
+                if ui.link(&cx.cat.tasks[j].name.en).clicked() {
                     self.open(j);
                 }
             }
@@ -393,7 +411,7 @@ fn picture(ui: &mut Ui, cx: &mut Ctx, file: &str, caption: &str) {
         }
         Ok(None) => {
             let (rect, _) = ui.allocate_exact_size(guess, Sense::hover());
-            ui.painter().rect_filled(rect, 3.0, PANEL);
+            ui.painter().rect_filled(rect, 4.0, PANEL);
         }
         Err(()) => {
             ui.label(muted("No se pudo cargar esta imagen."));
@@ -403,11 +421,6 @@ fn picture(ui: &mut Ui, cx: &mut Ctx, file: &str, caption: &str) {
         ui.label(muted(caption));
     }
     ui.add_space(6.0);
-}
-
-fn title(ui: &mut Ui, s: &str) {
-    ui.add_space(12.0);
-    ui.label(head(s, 17.0).color(GOLD));
 }
 
 fn maps_label(t: &Task) -> String {
@@ -431,17 +444,11 @@ pub fn thousands(n: u32) -> String {
 }
 
 fn checkbox(ui: &mut Ui, rect: Rect, s: &Status, id: Id) -> Response {
-    let r = ui.interact(rect.expand(6.0), id, Sense::click());
-    let on = *s == Status::Done;
-    r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, "Completada"));
-    let p = ui.painter();
-    p.rect(rect, 3.0, if on { GREEN } else { BG }, Stroke::new(1.5, if r.hovered() { GOLD } else if on { GREEN } else { MUTED }), StrokeKind::Inside);
-    let c = rect.center();
-    if on {
-        p.line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0), c + vec2(5.5, -4.5)], Stroke::new(2.2, BG));
-    } else if *s == Status::Failed {
-        p.line_segment([c - vec2(4.0, 4.0), c + vec2(4.0, 4.0)], Stroke::new(2.0, RED));
-        p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], Stroke::new(2.0, RED));
+    let r = check(ui, rect.center(), rect.width(), *s == Status::Done, id, "Completada");
+    if *s == Status::Failed {
+        let (c, p) = (rect.center(), ui.painter());
+        p.line_segment([c - vec2(4.0, 4.0), c + vec2(4.0, 4.0)], Stroke::new(2.4, RED));
+        p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], Stroke::new(2.4, RED));
     }
     r
 }
@@ -450,10 +457,10 @@ fn objective(ui: &mut Ui, cx: &mut Ctx, task: usize, k: usize, o: &Objective) {
     let closed = cx.d.status[task] == Status::Done;
     let have = if closed && !o.optional { o.count } else { cx.p.objective(o) };
     let full = have >= o.count;
-    Frame::new().fill(PANEL).corner_radius(3).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+    card(PANEL, 12).corner_radius(5).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_top(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
             let st = if full { Status::Done } else { Status::Available };
             if checkbox(ui, rect, &st, ui.scope_id().with(("obj", &o.id))).clicked() && !closed {
                 cx.out.push(Action::Objective(task, k, if full { 0 } else { o.count }));
@@ -465,13 +472,21 @@ fn objective(ui: &mut Ui, cx: &mut Ctx, task: usize, k: usize, o: &Objective) {
                     text.push_str(" (opcional)");
                 }
                 ui.add(Label::new(RichText::new(text).color(color)).wrap());
+                for group in &o.keys {
+                    ui.horizontal(|ui| {
+                        icon(ui, cx.imgs, cx.cat.items.get(&group[0]).map_or("", |i| &i.icon), 34.0);
+                        let names: Vec<_> = group.iter().map(|i| cx.cat.item_name(i)).collect();
+                        ui.add(Label::new(muted(names.join(" o "))).wrap());
+                    });
+                }
                 if (1..=4).contains(&o.items.len()) {
                     ui.horizontal_wrapped(|ui| {
                         for id in &o.items {
-                            icon(ui, cx.imgs, cx.cat.items.get(id).map_or("", |i| &i.icon), 34.0).on_hover_text(cx.cat.item_name(id, cx.p.lang));
+                            icon(ui, cx.imgs, cx.cat.items.get(id).map_or("", |i| &i.icon), 34.0);
+                            ui.label(muted(cx.cat.item_name(id)));
                         }
                         if o.fir {
-                            tag(ui, "Encontrado en raid", GOLD);
+                            tag(ui, "Encontrado en raid", ICE);
                         }
                     });
                 }

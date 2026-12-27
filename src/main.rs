@@ -3,6 +3,7 @@
 mod images;
 mod model;
 mod progress;
+mod raid;
 mod store;
 mod sync;
 mod tarkovdev;
@@ -15,7 +16,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TrackTarkov")
-            .with_inner_size([1360.0, 840.0])
+            .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1020.0, 620.0]),
         ..Default::default()
     };

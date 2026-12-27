@@ -72,6 +72,10 @@ pub fn run(status: &dyn Fn(String)) -> Result<Outcome, String> {
         }
         warnings.push(format!("{e}. Sigo con los últimos datos guardados."));
     }
+    status("Descargando los planos de los mapas".into());
+    if let Err(e) = tarkovdev::download_plans(&agent) {
+        warnings.push(format!("{e}. Uso los últimos guardados."));
+    }
     // Primera pasada solo para saber qué páginas de la wiki hacen falta.
     if let Err(e) = wiki.refresh_list(&agent) {
         warnings.push(format!("{e}. Uso la última lista de misiones guardada."));
@@ -110,6 +114,14 @@ pub fn run(status: &dyn Fn(String)) -> Result<Outcome, String> {
     Ok(Outcome { catalog, wiki, changes, warnings })
 }
 
+/// Que tarkov.dev afine la posición de un punto no es una novedad.
+fn same_goals(a: &[Objective], b: &[Objective]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| *a == Objective { spots: a.spots.clone(), ..b.clone() })
+}
+fn same_task(a: &Task, b: &Task) -> bool {
+    same_goals(&a.objectives, &b.objectives) && *a == Task { objectives: a.objectives.clone(), ..b.clone() }
+}
+
 fn diff(old: &Catalog, new: &Catalog, wiki: &Wiki, edited: &[String]) -> Vec<Change> {
     let when = now();
     let mk = |kind, t: &Task, detail: &str| Change { when, kind, task: t.id.clone(), name: t.name.clone(), detail: detail.into() };
@@ -118,16 +130,16 @@ fn diff(old: &Catalog, new: &Catalog, wiki: &Wiki, edited: &[String]) -> Vec<Cha
     for t in &new.tasks {
         match before.get(t.id.as_str()) {
             None => out.push(mk(ChangeKind::Added, t, "Misión nueva")),
-            Some(o) if *o != t => {
+            Some(o) if !same_task(o, t) => {
                 let mut what = Vec::new();
-                if o.objectives != t.objectives {
+                if !same_goals(&o.objectives, &t.objectives) {
                     what.push("objetivos");
                 }
                 if o.rewards != t.rewards {
                     what.push("recompensas");
                 }
-                if (&o.prereqs, o.player_level, o.ll, o.pool, &o.trader_levels, &o.reputation)
-                    != (&t.prereqs, t.player_level, t.ll, t.pool, &t.trader_levels, &t.reputation)
+                if (&o.prereqs, o.player_level, o.ll, (o.pool, o.pool_side), &o.trader_levels, &o.reputation)
+                    != (&t.prereqs, t.player_level, t.ll, (t.pool, t.pool_side), &t.trader_levels, &t.reputation)
                 {
                     what.push("requisitos");
                 }
@@ -168,12 +180,49 @@ mod tests {
             println!("  notas {:?} niveles {:?} una={}", t.notes, t.trader_levels.len(), t.any_prereq);
             println!("- {} ({}) mapas {:?} previas {:?}", t.name.en, c.trader_name(&t.trader), t.maps, t.prereqs);
             for ob in &t.objectives {
-                println!("    x{} {} fir={} items={:?}", ob.count, ob.text.en, ob.fir, ob.items.iter().map(|i| c.item_name(i, Lang::Es)).collect::<Vec<_>>());
+                println!("    x{} {} fir={} items={:?}", ob.count, ob.text.en, ob.fir, ob.items.iter().map(|i| c.item_name(i)).collect::<Vec<_>>());
             }
         }
         assert!(o.warnings.is_empty());
         assert!(c.tasks.len() > 400 && c.stations.len() > 20 && c.season.is_some());
         assert!(c.tasks.iter().any(|t| t.seasonal));
+        let plans = c.atlas.iter().filter(|m| m.plan.is_some()).count();
+        let spots: Vec<&Spot> = c.tasks.iter().flat_map(|t| &t.objectives).flat_map(|o| &o.spots).collect();
+        let (mut inside, mut total) = (0, 0);
+        for s in &spots {
+            if let Some(p) = c.atlas.iter().find(|m| m.name == s.map).and_then(|m| m.plan.as_ref()) {
+                let (u, v) = p.place(s.x, s.z);
+                total += 1;
+                inside += usize::from((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v));
+            }
+        }
+        println!("{} mapas, {plans} con plano, {} puntos, {inside}/{total} dentro del plano", c.atlas.len(), spots.len());
+        assert!(plans >= 8 && total > 300 && inside * 100 >= total * 98);
+        assert!(c.atlas.iter().all(|m| m.minutes > 0));
+
+        // Nada de lo que sale disponible al empezar puede depender de otra cosa.
+        let open = |p: &crate::progress::Progress| -> Vec<&Task> {
+            let d = crate::progress::Derived::new(c, p);
+            (0..c.tasks.len()).filter(|i| d.visible[*i] && d.status[*i] == crate::progress::Status::Available).map(|i| &c.tasks[i]).collect()
+        };
+        for side in ["BEAR", "USEC"] {
+            let mut p = crate::progress::Progress { level: 7, faction: side.into(), ..Default::default() };
+            for all in [false, true] {
+                if all {
+                    p.loyalty = c.traders.iter().filter(|t| t.story.is_some()).map(|t| (t.id.clone(), 1)).collect();
+                }
+                let list = open(&p);
+                println!("{side} nivel 7, comerciantes {all}: {} disponibles", list.len());
+                for t in &list {
+                    println!("  {} | {} | previas {} cupo {}", c.trader_name(&t.trader), t.name.en, t.prereqs.len(), t.quota(side));
+                    assert!(t.notes.is_empty() && t.quota(side) == 0 && t.player_level <= 7);
+                }
+            }
+        }
+        let task = |title: &str| c.tasks.iter().find(|t| t.wiki_title == title).unwrap();
+        assert_eq!(c.traders.iter().filter(|t| t.story.is_some()).count(), 4);
+        assert_eq!(task("The Huntsman Path - Big Game").prereqs.len(), 2);
+        assert!(task("A Helping Hand").player_level >= 20);
         let again = run(&|_| {}).unwrap();
         println!("segunda pasada: {} cambios", again.changes.len());
     }

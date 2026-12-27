@@ -20,7 +20,10 @@ pub struct Progress {
     pub level: u32,
     /// "BEAR" o "USEC".
     pub faction: String,
+    /// Un 0 indica que todavía no se tiene acceso a ese comerciante.
     pub loyalty: BTreeMap<String, u8>,
+    /// Requisitos que solo el jugador puede confirmar.
+    pub confirmed: BTreeSet<String>,
     pub done: BTreeSet<String>,
     pub failed: BTreeSet<String>,
     pub objectives: BTreeMap<String, u32>,
@@ -33,16 +36,18 @@ pub struct Progress {
     /// Coste (monedas GP, medallas Lega) anotado a mano por nivel de módulo.
     pub ref_costs: BTreeMap<String, (u32, u32)>,
     pub lang: Lang,
+    /// Mapa elegido en la pantalla de la próxima raid.
+    pub raid_map: String,
 }
 
 impl Default for Progress {
     fn default() -> Self {
         Self {
             setup_done: false, season: 0, season_name: String::new(), level: 1, faction: "BEAR".into(),
-            loyalty: BTreeMap::new(), done: BTreeSet::new(), failed: BTreeSet::new(),
+            loyalty: BTreeMap::new(), confirmed: BTreeSet::new(), done: BTreeSet::new(), failed: BTreeSet::new(),
             objectives: BTreeMap::new(), stock: BTreeMap::new(), used: BTreeMap::new(),
             stations: BTreeMap::new(), refs_builders: false, advanced_hideout: false,
-            ref_costs: BTreeMap::new(), lang: Lang::Es,
+            ref_costs: BTreeMap::new(), lang: Lang::Es, raid_map: String::new(),
         }
     }
 }
@@ -85,6 +90,17 @@ impl Progress {
     }
     pub fn ll(&self, trader: &str) -> u8 {
         self.loyalty.get(trader).copied().unwrap_or(1)
+    }
+    /// Los comerciantes que abre la historia cuentan como cerrados hasta que se diga
+    /// lo contrario o haya alguna misión suya hecha.
+    pub fn has_trader(&self, cat: &Catalog, id: &str) -> bool {
+        cat.trader(id).is_none_or(|t| t.story.is_none())
+            || self.loyalty.get(id).is_some_and(|n| *n > 0)
+            || cat.tasks.iter().any(|t| t.trader == id && self.done.contains(&t.id))
+    }
+    /// Comerciantes por los que todavía no se ha preguntado.
+    pub fn unasked<'a>(&self, cat: &'a Catalog) -> Vec<&'a Trader> {
+        cat.traders.iter().filter(|t| !self.loyalty.contains_key(&t.id) && !self.has_trader(cat, &t.id)).collect()
     }
     pub fn objective(&self, o: &Objective) -> u32 {
         self.objectives.get(&o.id).copied().unwrap_or(0).min(o.count)
@@ -233,6 +249,10 @@ pub enum Block {
     Task(usize, String),
     AnyTask(Vec<usize>),
     Prestige,
+    /// Falta el acceso al comerciante, que da la historia.
+    Trader(String),
+    /// Algo que el programa no puede comprobar.
+    Confirm(String),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -259,6 +279,18 @@ pub struct Need {
     pub sources: Vec<(Source, u32, bool)>,
 }
 
+/// Condiciones que tiene que confirmar el jugador.
+pub fn conditions(cat: &Catalog, t: &Task) -> Vec<String> {
+    let mut out = t.notes.clone();
+    if !out.iter().any(|n| n.contains("karma")) {
+        out.extend(t.reputation.iter().map(|r| match cat.trader_name(&r.trader) {
+            "Fence" => format!("Scav karma {} {}", r.op, r.value),
+            who => format!("{who} reputation {} {}", r.op, r.value),
+        }));
+    }
+    out
+}
+
 impl Need {
     pub fn missing(&self, s: Stock) -> (u32, u32) {
         let spare = s.fir.saturating_sub(self.fir);
@@ -276,6 +308,8 @@ pub struct Derived {
     /// Misiones necesarias para Collector / para desbloquear a Lightkeeper.
     pub kappa: HashSet<usize>,
     pub lightkeeper: HashSet<usize>,
+    /// Comerciantes a los que aún no se tiene acceso.
+    pub closed: HashSet<String>,
 }
 
 impl Derived {
@@ -292,9 +326,10 @@ impl Derived {
                 next[*r].push(i);
             }
         }
+        let closed: HashSet<String> = cat.traders.iter().filter(|t| !p.has_trader(cat, &t.id)).map(|t| t.id.clone()).collect();
         let mut memo = vec![None; n];
         for i in 0..n {
-            resolve(cat, p, &pool, i, &mut memo, &mut HashSet::new());
+            resolve(cat, p, (&pool, &closed), i, &mut memo, &mut HashSet::new());
         }
         let closure = |seed: &dyn Fn(&Task) -> bool| {
             let mut set = HashSet::new();
@@ -312,6 +347,7 @@ impl Derived {
             lightkeeper: closure(&|t| t.wiki_title == LIGHTKEEPER_LAST),
             visible,
             next,
+            closed,
         }
     }
 }
@@ -326,7 +362,7 @@ fn applies(cat: &Catalog, r: &Prereq, faction: &str) -> bool {
 }
 
 fn resolve(
-    cat: &Catalog, p: &Progress, pool: &HashMap<(&str, u8), u32>, i: usize,
+    cat: &Catalog, p: &Progress, rules: (&HashMap<(&str, u8), u32>, &HashSet<String>), i: usize,
     memo: &mut Vec<Option<Status>>, visiting: &mut HashSet<usize>,
 ) -> Status {
     if let Some(s) = &memo[i] {
@@ -345,6 +381,9 @@ fn resolve(
         if t.prestige {
             b.push(Block::Prestige);
         }
+        if rules.1.contains(&t.trader) {
+            b.push(Block::Trader(t.trader.clone()));
+        }
         if p.level < t.player_level {
             b.push(Block::Level(t.player_level));
         }
@@ -354,16 +393,14 @@ fn resolve(
                 b.push(Block::Loyalty(who.clone(), *n));
             }
         }
-        if let Some(need) = t.pool {
-            let have = pool.get(&(t.trader.as_str(), t.ll)).copied().unwrap_or(0);
-            if have < need {
-                b.push(Block::Pool { trader: t.trader.clone(), ll: t.ll, have, need });
-            }
+        let (have, need) = (rules.0.get(&(t.trader.as_str(), t.ll)).copied().unwrap_or(0), t.quota(&p.faction));
+        if have < need {
+            b.push(Block::Pool { trader: t.trader.clone(), ll: t.ll, have, need });
         }
         let (mut waiting, mut any_met) = (Vec::new(), false);
         for r in t.prereqs.iter().filter(|r| applies(cat, r, &p.faction)) {
             let Some(&j) = cat.index.get(&r.task) else { continue };
-            let met = match resolve(cat, p, pool, j, memo, visiting) {
+            let met = match resolve(cat, p, rules, j, memo, visiting) {
                 Status::Done => r.status.iter().any(|s| s == "complete" || s == "active"),
                 Status::Failed => r.status.iter().any(|s| s == "failed"),
                 Status::Available => r.status.iter().any(|s| s == "active"),
@@ -381,6 +418,7 @@ fn resolve(
         } else {
             b.extend(waiting.into_iter().map(|(j, s)| Block::Task(j, s)));
         }
+        b.extend(conditions(cat, t).into_iter().filter(|c| !p.confirmed.contains(c)).map(Block::Confirm));
         if b.is_empty() { Status::Available } else { Status::Locked(b) }
     };
     visiting.remove(&i);
@@ -441,7 +479,7 @@ pub fn station_blocks(cat: &Catalog, p: &Progress, l: &StationLevel) -> Vec<Stri
     let mut out = Vec::new();
     for (id, n) in &l.stations {
         if let Some(s) = cat.stations.iter().find(|s| s.id == *id) && p.station(s) < *n {
-            out.push(format!("{} nivel {n}", s.name.get(p.lang)));
+            out.push(format!("{} nivel {n}", s.name.en));
         }
     }
     for (id, n) in &l.traders {
@@ -494,6 +532,50 @@ mod tests {
         p.done.insert("other".into());
         assert!(matches!(status(&c, &p, "b"), Status::Locked(_)));
         p.done.insert("a".into());
+        assert_eq!(status(&c, &p, "b"), Status::Available);
+    }
+
+    #[test]
+    fn story_traders_start_closed() {
+        let tr = |id: &str, story: Option<&str>| Trader {
+            id: id.into(), name: id.into(), image: String::new(), max_level: 4, opened_by: None, story: story.map(str::to_owned),
+        };
+        let mut c = cat(vec![task("a"), task("b"), Task { trader: "free".into(), ..task("f") }]);
+        c.traders = vec![tr("p", Some("Tour")), tr("free", None)];
+        let mut p = Progress { level: 7, ..Default::default() };
+        assert_eq!(status(&c, &p, "a"), Status::Locked(vec![Block::Trader("p".into())]));
+        assert_eq!(status(&c, &p, "f"), Status::Available);
+        assert_eq!(p.unasked(&c).len(), 1);
+        // Con una misión suya hecha es que ya se tiene.
+        p.done.insert("a".into());
+        assert_eq!(status(&c, &p, "b"), Status::Available);
+        p.done.clear();
+        p.loyalty.insert("p".into(), 0);
+        assert!(p.unasked(&c).is_empty() && matches!(status(&c, &p, "a"), Status::Locked(_)));
+        p.loyalty.insert("p".into(), 1);
+        assert_eq!(status(&c, &p, "a"), Status::Available);
+    }
+
+    #[test]
+    fn unverifiable_conditions_wait_for_the_player() {
+        let rep = vec![RepReq { trader: "p".into(), op: ">=".into(), value: 4.0 }];
+        let c = cat(vec![
+            Task { notes: vec!["Scav karma of -1".into()], reputation: rep, ..task("a") },
+            Task { notes: vec!["Scav karma of -1".into()], ..task("b") }, after("c", "a", "active"),
+        ]);
+        let mut p = Progress::default();
+        assert_eq!(status(&c, &p, "a"), Status::Locked(vec![Block::Confirm("Scav karma of -1".into())]));
+        assert!(matches!(status(&c, &p, "c"), Status::Locked(_)));
+        p.confirmed.insert("Scav karma of -1".into());
+        assert!(["a", "b", "c"].iter().all(|t| status(&c, &p, t) == Status::Available));
+    }
+
+    #[test]
+    fn quota_can_depend_on_the_faction() {
+        let c = cat(vec![task("a"), Task { pool_side: Some((1, 0)), ..task("b") }]);
+        let mut p = Progress::default();
+        assert_eq!(status(&c, &p, "b"), Status::Locked(vec![Block::Pool { trader: "p".into(), ll: 1, have: 0, need: 1 }]));
+        p.faction = "USEC".into();
         assert_eq!(status(&c, &p, "b"), Status::Available);
     }
 

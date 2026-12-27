@@ -1,0 +1,106 @@
+---
+name: TrackTarkov
+description: La próxima raid como una carta de navegación, con el plano en el centro y el equipo al pie.
+colors:
+  noche: "#121a26"
+  noche-honda: "#0d131c"
+  noche-ficha: "#1c2737"
+  noche-elegida: "#27364b"
+  linea: "#293649"
+  borde: "#6d8199"
+  texto: "#e8edf3"
+  texto-suave: "#a9b8c9"
+  acento: "#c5d4e3"
+  hielo: "#a3bdd6"
+  falta: "#dcc27f"
+  hecho: "#94c2a8"
+  error: "#e6988e"
+  temporada: "#96c0e6"
+typography:
+  display:
+    fontFamily: "Source Serif 4"
+    fontSize: "62px"
+    fontWeight: 500
+  headline:
+    fontFamily: "Source Serif 4"
+    fontSize: "32px"
+    fontWeight: 600
+  title:
+    fontFamily: "Source Serif 4"
+    fontSize: "19px"
+    fontWeight: 600
+  body:
+    fontFamily: "Source Sans 3"
+    fontSize: "15.5px"
+    fontWeight: 400
+  label:
+    fontFamily: "Source Sans 3"
+    fontSize: "15px"
+    fontWeight: 600
+rounded:
+  panel: "8px"
+  control: "5px"
+  casilla: "4px"
+spacing:
+  hueco: "24px"
+  margen: "26px"
+---
+
+# Design System: TrackTarkov
+
+Los valores viven en `src/ui/theme.rs` y los del plano, en `PLAN_CSS` (`src/images.rs`). Si cambian allí, hay que cambiarlos aquí.
+
+## Overview
+
+**Idea: la carta de navegación.** El plano ocupa el centro. A la derecha está lo que hay que hacer y al pie, lo que hay que llevar. Todo lo demás es azul noche, líneas finas y texto.
+
+Es sobria a propósito: el usuario pidió algo elegante y serio en lugar de la versión anterior, de esquinas redondas y una caja grande de color.
+
+## Colors
+
+- **Noche:** fondo (`noche`), barra y franja de equipo (`noche-honda`), ratón encima (`noche-ficha`) y fila elegida (`noche-elegida`).
+- **Acento:** la pestaña y el filtro elegidos, el botón principal y los números listos. Lleva texto oscuro.
+- **Hielo:** enlaces, foco del teclado y extracciones.
+- **Falta (oro pálido):** solo para algo que falta.
+- **Hecho (verde apagado):** completado o listo para entregar.
+
+**Regla del oro:** si no falta nada, no hay oro en la pantalla.
+
+## Typography
+
+Source Serif 4 para títulos y nombres de misión en la raid; Source Sans 3 para todo lo demás, también las cifras. Source Sans se agranda un 6 % al cargarla porque se ve más pequeña que otras. El nombre del mapa va a 62 px y baja si no cabe.
+
+## Layout
+
+Base de 1440 × 860 puntos; `fit` agranda todo con la ventana, de 0.85 a 1.7.
+
+- **Raid:** nombre y lista de mapas a la izquierda, plano en el centro, misiones a la derecha y equipo al pie. El plano se pone al lado del nombre o debajo, donde quepa más grande.
+- Sin nada que llevar, la franja de equipo se reduce a una línea.
+- Las listas se separan con una línea fina, no con fichas.
+
+## Elevation & Depth
+
+Sin sombras en las pantallas. La profundidad es de tono: hondo, fondo, ficha, elegido.
+
+## Shapes
+
+Esquinas poco redondas y casillas cuadradas. En el plano, un número relleno es una misión lista, uno solo con borde es que falta algo y un triángulo es una extracción: la forma dice lo mismo que el color.
+
+## Components
+
+- **Objeto (`slot`):** icono, cantidad, botones y nombre. Si falta, la cantidad va en oro; si está, el icono se apaga y lleva una marca verde. La cantidad se puede pulsar para escribirla.
+- **Icono de objeto (`items::tile`):** cuadrado con lo que falta abajo a la derecha y para qué es arriba a la izquierda (`mark`: hoja para misiones, casa para hideout). Una marca azul junto al número indica encontrado en raid. Al pulsarlo se abre su ficha; el nombre no se ve antes.
+- **Plano del hideout (`hideout.rs`):** habitaciones con paredes, puertas y pasillos. Hondo si no está construido, ficha si lo está, borde claro el elegido. Una flecha clara indica que se puede subir ya.
+- **Fila (`row_fill`):** línea fina al pie; relleno al pasar el ratón o elegirla.
+- **Casilla (`check`):** marca algo como hecho con un clic. Siempre sale el aviso con Deshacer.
+- **Contador (`stepper`, `sign`):** menos, cantidad y más.
+- **Etiqueta (`tag`):** una condición, como Kappa.
+
+## Do's and Don'ts
+
+- **Sí:** enseñar primero lo que falta y decir qué no se puede comprobar.
+- **Sí:** acompañar cada color con una forma, un número o un texto.
+- **Sí:** mantener a la vista el crédito de los planos.
+- **No:** usar oro para decorar o destacar.
+- **No:** usar la letra con remates en controles, cifras o textos largos.
+- **No:** meter cada cosa en su propia ficha.
