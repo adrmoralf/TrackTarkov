@@ -3,11 +3,13 @@
 mod auto;
 mod exits;
 mod images;
+mod labyrinth;
 mod logs;
 mod market;
 mod model;
 mod progress;
 mod raid;
+mod shots;
 mod store;
 mod sync;
 mod tarkovdev;

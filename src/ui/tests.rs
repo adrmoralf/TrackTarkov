@@ -66,7 +66,7 @@ fn motion() {
     until(&mut h, "sincronización", |a| a.job.is_none());
     h.state_mut().p = Progress { setup_done: true, season: 1, level: 16, raid_map: "Customs".into(), ..Default::default() };
     h.state_mut().setup = None;
-    h.state_mut().d = Derived::new(&h.state().cat, &h.state().p);
+    h.state_mut().derive();
     h.run_steps(90);
     until(&mut h, "imágenes", |a| !a.imgs.loading());
     let dir = store::dir().join("animaciones");
@@ -106,7 +106,7 @@ fn raid_tour(h: &mut H) {
             a.p.complete(&a.cat, &id);
         }
     }
-    a.d = Derived::new(&a.cat, &a.p);
+    a.derive();
     for (name, n) in [("Customs", "a"), ("Streets of Tarkov", "b"), ("Factory", "c"), ("The Lab", "d"), ("Woods", "e"), ("Shoreline", "f")] {
         h.state_mut().apply(vec![Action::Map(name.into())], &egui::Context::default());
         shot(h, &format!("raid-{n}"));
@@ -182,7 +182,7 @@ fn raid_tour(h: &mut H) {
     let a = h.state_mut();
     a.p = start;
     a.undo.clear();
-    a.d = Derived::new(&a.cat, &a.p);
+    a.derive();
 }
 
 fn ready<'a>() -> H<'a> {
@@ -192,8 +192,7 @@ fn ready<'a>() -> H<'a> {
     until(&mut h, "sincronización", |a| a.job.is_none());
     h.state_mut().p = Progress { setup_done: true, season: h.state().cat.season.as_ref().map_or(1, |s| s.number), level: 40, raid_map: "Reserve".into(), ..Default::default() };
     h.state_mut().setup = None;
-    let cat = &h.state().cat;
-    h.state_mut().d = Derived::new(cat, &h.state().p);
+    h.state_mut().derive();
     h.run_steps(10);
     h
 }
@@ -230,7 +229,6 @@ fn floors() {
         h.drop_at(pos2(x, y));
         h.run_steps(12);
     };
-    let on = |h: &H, name: &str| h.get_by_role_and_label(accesskit::Role::Button, name).accesskit_node().toggled() == Some(accesskit::Toggled::True);
     assert!(on(h, "Búnkeres") && !on(h, "Superficie"));
 
     for (map, floor, n) in [("Interchange", "1.ª (garaje)", "interchange"), ("Factory", "Túneles", "factory"), ("The Lab", "Sótano", "lab"), ("Icebreaker", "Bridge (8)", "icebreaker")] {
@@ -252,9 +250,24 @@ fn floors() {
     go(h, "Customs");
     tap(h, 671.0, 620.0);
     assert!(on(h, "Dorms") && on(h, "1.ª planta"));
+    // The Labyrinth: la guía de cada cámara, con las fotos de la wiki.
+    go(h, "The Labyrinth");
+    shot(h, "p-laberinto-0");
+    for (i, c) in crate::labyrinth::CHAMBERS.iter().enumerate() {
+        press(h, c.name, "p-laberinto-abre");
+        until(h, "fotos", |a| !a.imgs.loading());
+        shot(h, &format!("p-laberinto-{}", i + 1));
+        assert!(h.state().imgs.is_ready(&crate::images::wiki_key(c.photo)), "falta la foto de {}", c.name);
+        h.get_by_label("Y ahora, a la salida").scroll_to_me();
+        h.run_steps(8);
+        until(h, "fotos", |a| !a.imgs.loading());
+        shot(h, &format!("p-laberinto-{}-salida", i + 1));
+        press(h, c.name, "p-laberinto-cierra");
+    }
     for map in ["Streets of Tarkov", "Ground Zero", "Woods"] {
         go(h, map);
         assert!(h.query_by_label("1.ª planta").is_none(), "{map} no lleva plantas");
+        shot(h, &format!("p-{map}"));
     }
 }
 
@@ -305,6 +318,8 @@ fn auto_tour(h: &mut H) {
     until(h, "mapa de la raid", |a| a.p.raid_map == "Customs" && a.tab == Tab::Raid);
     assert!(!saved().done.contains(&ids[0].0));
     shot(h, "16-raid");
+    clock_tour(h, &app, &dir.join("x network-connection_000.log"));
+    shots_tour(h, &game.join("Screenshots"));
 
     // Una que no se reconoce se pregunta.
     let peace = h.state().cat.traders.iter().find(|t| t.name == "Peacekeeper").unwrap().id.clone();
@@ -317,10 +332,82 @@ fn auto_tour(h: &mut H) {
     let a = h.state_mut();
     a.p = start;
     a.undo.clear();
-    a.d = Derived::new(&a.cat, &a.p);
+    a.derive();
     h.run_steps(5);
     assert!(h.state().ear.is_none());
     std::fs::remove_dir_all(&game).unwrap();
+}
+
+fn on(h: &H, name: &str) -> bool {
+    h.get_by_role_and_label(accesskit::Role::Button, name).accesskit_node().toggled() == Some(accesskit::Toggled::True)
+}
+
+/// El reloj empieza con la raid, avisa a su hora y se quita al salir.
+fn clock_tour(h: &mut H, app: &std::path::Path, net: &std::path::Path) {
+    use crate::logs::tests::append;
+    assert!(h.state().live.is_none(), "todavía está cargando");
+    append(app, "2099-01-01 10:02:30.000|1.4|Info|application|GameStarted:1(1) real:1(1) diff:0\r\n");
+    until(h, "reloj", |a| a.live.is_some());
+    assert!(h.query_by_label_contains("Customs, quedan 3").is_some());
+    shot(h, "17-reloj");
+    // The Way Up se abre en el minuto 15.
+    let maze = h.state().cat.atlas.iter().find(|m| m.name == crate::labyrinth::MAP).unwrap().clone();
+    h.state_mut().live = Some(Live::new(&maze, now() as i64 - 15 * 60 + 40, false));
+    h.run_steps(3);
+    assert!(h.query_by_label("The Way Up abre en").is_some());
+    shot(h, "17-reloj-salida");
+    h.state_mut().live.as_mut().unwrap().start -= 45;
+    h.run_steps(3);
+    assert!(h.query_by_label("The Way Up ya está abierta").is_some());
+    shot(h, "17-reloj-aviso");
+    h.set_size(vec2(1020.0, 620.0));
+    shot(h, "17-reloj-pequena");
+    h.set_size(vec2(1440.0, 900.0));
+    h.state_mut().live = Some(Live::new(&maze, now() as i64 - 300, true));
+    h.run_steps(3);
+    assert!(h.query_by_label("The Labyrinth, dentro desde hace").is_some());
+    append(net, "2099-01-01 10:20:00.000|1.4|Info|network-connection|Enter to the 'Disconnected' state (address: x, reason: 0)\r\n");
+    until(h, "fin de la raid", |a| a.live.is_none());
+}
+
+/// Una captura señala el sitio, y elige el plano, la planta y la cámara.
+fn shots_tour(h: &mut H, folder: &std::path::Path) {
+    click(h, "Personaje");
+    let name = "Señalar mi posición en el plano al hacer una captura";
+    h.get_by_role_and_label(accesskit::Role::CheckBox, name).scroll_to_me();
+    h.run_steps(40);
+    h.get_by_role_and_label(accesskit::Role::CheckBox, name).click();
+    h.run_steps(5);
+    h.state_mut().setup.as_mut().unwrap().set_shots(folder.to_str().unwrap());
+    h.run_steps(5);
+    h.get_by_label_contains("Se espera a que aparezca").scroll_to_me();
+    shot(h, "18-posicion-personaje");
+    click(h, "Guardar");
+    assert!(saved().auto.shots);
+    until(h, "vigilancia", |a| a.eye.is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::create_dir_all(folder).unwrap();
+    let take = |h: &mut H, map: &str, x: f32, y: f32, z: f32, file: &str| {
+        h.state_mut().p.raid_map = map.into();
+        h.state_mut().tab = Tab::Items;
+        h.run_steps(3);
+        std::fs::write(folder.join(format!("2099-01-01[10-05]_{x:.2}, {y:.2}, {z:.2}_0.00000, 0.38268, 0.00000, 0.92388_1.00 (0).png")), "").unwrap();
+        until(h, "posición", |a| a.tab == Tab::Raid);
+        until(h, "plano", |a| !a.imgs.loading());
+        shot(h, file);
+        assert!(h.state().p.raid_map == map);
+    };
+    let dorms = h.state().cat.atlas.iter().find(|m| m.name == "Customs").unwrap().detail.clone().unwrap();
+    let [a, b, c, d] = dorms.area;
+    let (x, z) = ((a + c) / 2.0, (b + d) / 2.0);
+    let second = (1..=dorms.plan.floors.len()).chain([0]).find(|f| dorms.plan.floor(*f).name == "2.ª planta").unwrap();
+    let y = (-20..60).map(|y| y as f32 / 2.0).find(|y| dorms.plan.level(x, z, Some(*y)) == Some(second)).unwrap();
+    take(h, "Customs", x, y, z, "18-posicion-dorms");
+    assert!(on(h, "Dorms") && on(h, "2.ª planta"));
+    take(h, "Customs", 200.0, 1.0, -100.0, "18-posicion-customs");
+    assert!(on(h, "Mapa entero"));
+    take(h, "The Labyrinth", -50.0, 0.0, -14.0, "18-posicion-laberinto");
+    assert!(on(h, "Fuego"), "la cámara se elige sola");
 }
 
 /// Cada paso se deshace por separado, y los toques seguidos sobre un número cuentan como uno.
@@ -353,7 +440,7 @@ fn undo_tour(h: &mut H) {
     a.p = start;
     a.undo.clear();
     a.toast = None;
-    a.d = Derived::new(&a.cat, &a.p);
+    a.derive();
     h.run_steps(3);
 }
 
@@ -443,6 +530,14 @@ fn tour() {
     h.run_steps(8);
     shot(&mut h, "6-objetos-formas");
     assert!(h.query_all_by_label_contains("Fabricar en ").next().is_some());
+    h.state_mut().items = Default::default();
+    h.run_steps(3);
+    click(&mut h, "No vender");
+    shot(&mut h, "6-no-vender");
+    assert!(h.query_by_label("Muy pronto").is_some());
+    h.get_all_by_label_contains(", faltan ").nth(3).unwrap().click();
+    h.run_steps(8);
+    shot(&mut h, "6-no-vender-ficha");
     h.state_mut().items = Default::default();
     h.set_size(vec2(1020.0, 620.0));
     shot(&mut h, "6-objetos-pequena");

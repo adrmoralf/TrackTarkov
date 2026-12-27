@@ -1,6 +1,7 @@
 //! Ventana principal: barra superior, pestañas y aplicación de acciones.
 mod hideout;
 mod items;
+mod labyrinth;
 mod news;
 mod quests;
 mod raid;
@@ -11,8 +12,9 @@ mod version;
 #[cfg(test)]
 mod tests;
 
-use crate::{auto::Heard, images::Images, logs, model::*, progress::*, store, sync::{self, Change, Msg}, wiki::{self, Wiki}};
+use crate::{auto::Heard, images::Images, logs, model::*, progress::*, raid::{Call, Outlook, calls, outlook}, shots, store, sync::{self, Change, Msg}, wiki::{self, Wiki}};
 use eframe::egui::{self, *};
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -59,6 +61,8 @@ pub struct Ctx<'a> {
     pub cat: &'a Catalog,
     pub p: &'a Progress,
     pub d: &'a Derived,
+    /// Lo que se saca de ir a cada mapa.
+    pub look: &'a BTreeMap<String, Outlook>,
     pub wiki: &'a Wiki,
     pub imgs: &'a mut Images,
     pub out: &'a mut Vec<Action>,
@@ -68,6 +72,31 @@ impl Ctx<'_> {
     pub fn lang(&self) -> Lang {
         self.p.lang
     }
+}
+
+/// La raid en la que se está jugando.
+struct Live {
+    map: String,
+    scav: bool,
+    /// Cuándo ha empezado, en segundos desde 1970, y cuántos dura.
+    start: i64,
+    length: i64,
+    calls: Vec<Call>,
+    /// Hasta qué segundo se ha avisado ya.
+    told: i64,
+}
+
+impl Live {
+    fn new(map: &MapInfo, start: i64, scav: bool) -> Self {
+        // El Scav entra con la raid empezada: no se sabe por qué minuto va.
+        let calls = if scav { Vec::new() } else { calls(map) };
+        Self { map: map.name.clone(), scav, start, length: i64::from(map.minutes) * 60, calls, told: now() as i64 - start }
+    }
+}
+
+/// "23:05".
+fn span(secs: i64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 struct Toast {
@@ -96,10 +125,14 @@ pub struct App {
     wiki: Wiki,
     p: Progress,
     d: Derived,
+    look: BTreeMap<String, Outlook>,
     undo: Vec<Step>,
     steps: u64,
     /// Carpeta y fecha con las que se leen los registros del juego.
     ear: Option<((String, i64), logs::Ear)>,
+    /// Carpeta en la que se miran las capturas.
+    eye: Option<(String, shots::Eye)>,
+    live: Option<Live>,
     imgs: Images,
     tab: Tab,
     raid: raid::State,
@@ -135,12 +168,15 @@ impl App {
         let _ = p.migrate(&cat);
         let d = Derived::new(&cat, &p);
         let setup = (!p.setup_done).then(|| setup::State::new(&p, false));
-        Self {
+        let mut app = Self {
             d, cat, p, error, setup,
             wiki: sync::load_wiki(),
             undo: Vec::new(),
             steps: 0,
             ear: None,
+            eye: None,
+            live: None,
+            look: BTreeMap::new(),
             sync_error: None,
             imgs: Images::new(ctx),
             tab: Tab::Raid,
@@ -158,7 +194,15 @@ impl App {
             version: version::State::new(ctx),
             page: (i8::MIN, 0.0, 0.0),
             turn: 0.0,
-        }
+        };
+        app.derive();
+        app
+    }
+
+    /// Lo que se calcula a partir del progreso y del catálogo.
+    fn derive(&mut self) {
+        self.d = Derived::new(&self.cat, &self.p);
+        self.look = self.cat.atlas.iter().map(|m| (m.name.clone(), outlook(&self.cat, &self.p, &self.d, &m.name))).collect();
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
@@ -213,7 +257,7 @@ impl App {
                     if dirty {
                         self.report(self.p.save());
                     }
-                    self.d = Derived::new(&self.cat, &self.p);
+                    self.derive();
                     let before = self.p.clone();
                     let heard = self.p.settle(&self.cat);
                     self.heard(before, &heard);
@@ -240,6 +284,9 @@ impl App {
         if since != self.ear.as_ref().map(|e| e.0.1) || self.ear.as_ref().is_some_and(|e| e.0.0 != self.p.auto.folder) {
             self.ear = since.map(|t| ((self.p.auto.folder.clone(), t), logs::listen(ctx.clone(), self.p.auto.folder.clone(), t)));
         }
+        if self.ear.is_none() {
+            self.live = None;
+        }
         while let Some(Ok(msg)) = self.ear.as_ref().map(|e| e.1.inbox.try_recv()) {
             match msg {
                 logs::Msg::Quests(events) => {
@@ -247,15 +294,20 @@ impl App {
                     let heard = self.p.hear(&self.cat, &events);
                     self.heard(before, &heard);
                 }
-                logs::Msg::Map(id) => {
-                    let Some(m) = self.cat.atlas.iter().find(|m| m.ids.iter().any(|x| x.eq_ignore_ascii_case(&id))) else { continue };
-                    let text = format!("Entrando en {}", m.name);
-                    if m.name != self.p.raid_map {
-                        self.p.raid_map = m.name.clone();
-                        self.report(self.p.save());
+                logs::Msg::Raid(r) => {
+                    let Some(m) = self.cat.atlas.iter().find(|m| m.ids.iter().any(|x| x.eq_ignore_ascii_case(&r.map))) else { continue };
+                    let name = m.name.clone();
+                    self.live = r.start.filter(|_| !r.over).map(|start| Live::new(m, start, r.scav));
+                    if r.over || r.start.is_none() {
+                        self.raid.forget();
                     }
-                    self.tab = Tab::Raid;
-                    self.say(text, false);
+                    if r.over {
+                        continue;
+                    }
+                    if r.start.is_none() {
+                        self.say(format!("Entrando en {name}"), false);
+                    }
+                    self.visit(name);
                 }
                 logs::Msg::Missing => {
                     self.error = Some("No encuentro los registros del juego. Indica en Personaje dónde está instalado, o quita allí el marcado automático.".into());
@@ -264,12 +316,102 @@ impl App {
         }
     }
 
+    /// Enseña el plano de un mapa.
+    fn visit(&mut self, map: String) {
+        if map != self.p.raid_map {
+            self.p.raid_map = map;
+            self.report(self.p.save());
+        }
+        self.tab = Tab::Raid;
+    }
+
+    /// Señala en el plano dónde se ha hecho la última captura, si el jugador lo ha activado.
+    fn look_for_me(&mut self, ctx: &egui::Context) {
+        let folder = (self.p.auto.shots && self.p.setup_done).then_some(&self.p.auto.shots_folder);
+        if folder != self.eye.as_ref().map(|e| &e.0) {
+            self.eye = folder.map(|f| (f.clone(), shots::watch(ctx.clone(), f.clone())));
+        }
+        let Some(fix) = self.eye.as_ref().and_then(|e| e.1.inbox.try_iter().last()) else { return };
+        // La captura no dice el mapa: es el de la raid, o el que se está viendo.
+        let name = self.live.as_ref().map_or(&self.p.raid_map, |l| &l.map).clone();
+        let Some(m) = self.cat.atlas.iter().find(|m| m.name == name) else { return };
+        if self.raid.locate(m, fix) {
+            self.visit(name);
+        } else {
+            self.say(format!("Esa captura no es de {name}. Elige antes el mapa en el que estás."), false);
+        }
+    }
+
+    /// El reloj de la raid: avisa a su hora y se quita al acabar.
+    fn tick(&mut self, ctx: &egui::Context) {
+        let Some(l) = &mut self.live else { return };
+        let t = now() as i64 - l.start;
+        if t > l.length + 180 {
+            self.live = None;
+            self.raid.forget();
+            return;
+        }
+        let due = l.calls.iter().rfind(|c| l.told < c.at && c.at <= t).map(|c| c.now.clone());
+        l.told = t;
+        let part = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_millis());
+        ctx.request_repaint_after(Duration::from_millis(u64::from(1000 - part.min(990))));
+        if let Some(text) = due {
+            self.say(text, false);
+            if let Some(toast) = &mut self.toast {
+                // Quien juega mira esta pantalla de vez en cuando.
+                toast.until += Duration::from_secs(14);
+            }
+        }
+    }
+
+    /// Lo que queda de raid y lo siguiente que va a pasar, si cabe.
+    fn show_clock(&mut self, ui: &mut Ui) {
+        let Some(l) = &self.live else { return };
+        let t = (now() as i64 - l.start).max(0);
+        let left = (l.length - t).max(0);
+        let (what, time, color) = if l.scav {
+            (format!("{}, dentro desde hace", l.map), span(t), TEXT)
+        } else {
+            (format!("{}, quedan", l.map), span(left), if left <= 300 { RED } else { TEXT })
+        };
+        let help = if l.scav {
+            "Entras con la raid empezada: los registros no dicen cuánto queda."
+        } else {
+            "Aproximado: cuenta desde que los registros del juego dicen que empieza la raid."
+        };
+        // Las cifras no miden lo mismo: con el ancho fijo, el texto no baila.
+        let digits = |ui: &mut Ui, s: &str, font: FontId, color: Color32| {
+            let wide: String = s.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+            let size = ui.painter().layout_no_wrap(wide, font.clone(), color).size();
+            let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{what} {s}")));
+            focus(ui, rect, &r, 3.0);
+            ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, s, font, color);
+            r
+        };
+        ui.spacing_mut().item_spacing.x = 7.0;
+        ui.add_space(12.0);
+        let go = digits(ui, &time, medium(21.0), color).on_hover_text(help).on_hover_cursor(CursorIcon::PointingHand).clicked();
+        ui.label(muted(&what));
+        if let Some(c) = l.calls.iter().find(|c| c.at > t && !c.until.is_empty()) {
+            let need = ui.painter().layout_no_wrap(format!("{} 00:00", c.until), FontId::proportional(15.0), TEXT).size().x + 40.0;
+            if ui.available_width() > need {
+                ui.add_space(18.0);
+                digits(ui, &span(c.at - t), medium(15.5), ICE);
+                ui.label(muted(&c.until));
+            }
+        }
+        if go {
+            self.visit(self.live.as_ref().map(|l| l.map.clone()).unwrap_or_default());
+        }
+    }
+
     /// Guarda y anuncia lo que se ha marcado solo.
     fn heard(&mut self, before: Progress, heard: &Heard) {
         if self.p == before {
             return;
         }
-        self.d = Derived::new(&self.cat, &self.p);
+        self.derive();
         self.report(self.p.save());
         if let Some(text) = heard.text(&self.cat) {
             self.say(text, true);
@@ -305,7 +447,7 @@ impl App {
             self.p = Progress { raid_map: now.raid_map, map_layers: now.map_layers, auto: now.auto, ..step.before };
             // Los datos pueden haberse actualizado desde entonces.
             self.p.migrate(&self.cat);
-            self.d = Derived::new(&self.cat, &self.p);
+            self.derive();
             self.report(self.p.save());
             self.toast = None;
         }
@@ -411,7 +553,7 @@ impl App {
             }
         }
         if self.p != before {
-            self.d = Derived::new(&self.cat, &self.p);
+            self.derive();
             self.report(self.p.save());
             self.remember(before, what);
         } else if let Some(t) = &mut self.toast && t.undo.is_some_and(|id| id > self.steps) {
@@ -488,6 +630,7 @@ impl App {
                 if tool(ui, Glyph::Refresh(self.turn), &name, false).clicked() {
                     out.push(Action::Refresh);
                 }
+                self.show_clock(ui);
             });
         });
     }
@@ -587,6 +730,8 @@ impl eframe::App for App {
         }
         self.poll(ctx);
         self.listen(ctx);
+        self.look_for_me(ctx);
+        self.tick(ctx);
         self.version.poll(ctx);
         self.spin(ctx);
         let typing = ctx.memory(|m| m.focused().is_some());
@@ -683,7 +828,7 @@ impl eframe::App for App {
         } else {
             let ui = &mut self.page(ui);
             let mut cx = Ctx {
-                cat: &self.cat, p: &self.p, d: &self.d, wiki: &self.wiki, imgs: &mut self.imgs, out: &mut out,
+                cat: &self.cat, p: &self.p, d: &self.d, look: &self.look, wiki: &self.wiki, imgs: &mut self.imgs, out: &mut out,
             };
             match self.tab {
                 Tab::Raid => self.raid.show(ui, &mut cx),
@@ -759,7 +904,7 @@ impl App {
                 }
                 self.p.setup_done = true;
                 self.setup = None;
-                self.d = Derived::new(&self.cat, &self.p);
+                self.derive();
                 self.report(self.p.save());
                 self.remember(before, None);
             }
@@ -771,7 +916,7 @@ impl App {
                     self.p = Progress { lang: self.p.lang, still: self.p.still, auto, ..Default::default() };
                     self.undo.clear();
                     self.setup = Some(setup::State::new(&self.p, false));
-                    self.d = Derived::new(&self.cat, &self.p);
+                    self.derive();
                     self.report(self.p.save());
                     self.say(format!("Progreso anterior guardado en {}", path.display()), false);
                 }

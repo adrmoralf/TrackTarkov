@@ -620,6 +620,66 @@ pub fn needs(cat: &Catalog, p: &Progress, d: &Derived, f: NeedFilter) -> Vec<Nee
     map.into_values().collect()
 }
 
+/// Cuánto falta para poder empezar una misión.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Wait {
+    /// Misiones que hay que terminar antes.
+    pub tasks: u32,
+    /// Nivel que hay que tener.
+    pub level: u32,
+    /// El comerciante al que más lealtad le falta: su sitio en la lista, la que pide y cuánta falta.
+    pub loyalty: Option<(usize, u8, u8)>,
+    /// Falta algo que no se puede medir, como el acceso a un comerciante o el karma.
+    pub other: bool,
+}
+
+impl Wait {
+    /// Para ordenar: una misión y un nivel cuentan lo mismo, y subir la lealtad, como varias.
+    pub fn rank(&self, level: u32) -> u32 {
+        let loyalty = self.loyalty.map_or(0, |l| u32::from(l.2) * 5);
+        self.tasks.max(self.level.saturating_sub(level)).max(loyalty).max(if self.other { 3 } else { 1 })
+    }
+
+    /// Hacen falta los dos.
+    fn and(self, o: Self) -> Self {
+        Self {
+            tasks: self.tasks.max(o.tasks), level: self.level.max(o.level), other: self.other || o.other,
+            loyalty: self.loyalty.into_iter().chain(o.loyalty).max_by_key(|l| l.2),
+        }
+    }
+}
+
+/// Lo que falta para cada misión. Para las disponibles, nada.
+pub fn waits(cat: &Catalog, p: &Progress, d: &Derived) -> Vec<Wait> {
+    fn of(cat: &Catalog, p: &Progress, d: &Derived, i: usize, memo: &mut Vec<Option<Wait>>) -> Wait {
+        if let Some(w) = memo[i] {
+            return w;
+        }
+        // Un ciclo en los datos no puede colgar el programa.
+        memo[i] = Some(Wait::default());
+        let Status::Locked(blocks) = &d.status[i] else { return Wait::default() };
+        let next = |w: Wait| Wait { tasks: w.tasks + 1, ..w };
+        let mut out = Wait::default();
+        for b in blocks {
+            out = out.and(match b {
+                Block::Level(level) => Wait { level: *level, ..Default::default() },
+                Block::Task(j, _) => next(of(cat, p, d, *j, memo)),
+                Block::AnyTask(list) => list.iter().map(|j| next(of(cat, p, d, *j, memo))).min_by_key(|w| w.rank(p.level)).unwrap_or_default(),
+                Block::Pool { have, need, .. } => Wait { tasks: need - have, ..Default::default() },
+                Block::Loyalty(who, n) => {
+                    let lacks = n.saturating_sub(p.ll(who).max(1));
+                    Wait { loyalty: cat.traders.iter().position(|t| t.id == *who).filter(|_| lacks > 0).map(|t| (t, *n, lacks)), ..Default::default() }
+                }
+                Block::Trader(_) | Block::Confirm(_) | Block::Prestige => Wait { other: true, ..Default::default() },
+            });
+        }
+        memo[i] = Some(out);
+        out
+    }
+    let mut memo = vec![None; cat.tasks.len()];
+    (0..cat.tasks.len()).map(|i| of(cat, p, d, i, &mut memo)).collect()
+}
+
 /// Requisitos que faltan para construir un nivel, sin contar materiales.
 pub fn station_blocks(cat: &Catalog, p: &Progress, l: &StationLevel) -> Vec<String> {
     let mut out = Vec::new();
@@ -679,6 +739,29 @@ mod tests {
         assert!(matches!(status(&c, &p, "b"), Status::Locked(_)));
         p.done.insert("a".into());
         assert_eq!(status(&c, &p, "b"), Status::Available);
+    }
+
+    #[test]
+    fn waits_count_quests_and_levels() {
+        let c = cat(vec![
+            task("a"), after("b", "a", "complete"), after("c", "b", "complete"),
+            Task { player_level: 30, ..task("d") }, after("e", "d", "complete"),
+            Task { any_prereq: true, prereqs: [after("", "c", "complete").prereqs, after("", "a", "complete").prereqs].concat(), ..task("f") },
+            Task { pool: Some(4), ..task("g") }, Task { ll: 3, ..task("h") }, after("i", "h", "complete"),
+            Task { notes: vec!["karma".into()], ..task("j") },
+        ]);
+        let c = Catalog { traders: vec![Trader { id: "p".into(), name: "P".into(), image: String::new(), max_level: 4, opened_by: None, story: None }], ..c };
+        let p = Progress { level: 10, ..Default::default() };
+        let w = waits(&c, &p, &Derived::new(&c, &p));
+        let of = |id: &str| (w[c.index[id]].tasks, w[c.index[id]].level);
+        assert_eq!([of("a"), of("b"), of("c")], [(0, 0), (1, 0), (2, 0)]);
+        assert_eq!([of("d"), of("e")], [(0, 30), (1, 30)]);
+        // Con una de las dos basta: cuenta la más cercana.
+        assert_eq!((of("f"), of("g")), ((1, 0), (4, 0)));
+        assert_eq!(w[c.index["e"]].rank(10), 20);
+        // La lealtad que falta pesa, y la heredan las siguientes.
+        assert_eq!((w[c.index["i"]].loyalty, w[c.index["i"]].rank(10)), (Some((0, 3, 2)), 10));
+        assert_eq!(w[c.index["j"]].rank(10), 3);
     }
 
     #[test]

@@ -36,8 +36,10 @@ Eliges mapa y ves juntos los objetivos pendientes, dónde están y lo que te fal
 - La rueda acerca, se arrastra para mover el plano y con doble clic vuelve entero.
 - **Plantas:** en Reserve, Interchange, Factory, The Lab e Icebreaker, unos botones cambian de una a otra y dicen cuántas de tus misiones pasan por cada una.
 - **El Resort de Shoreline y los Dorms de Customs** tienen su propio plano, planta por planta, con el número de cada habitación con llave y tus objetivos. Se abren con su botón o pulsándolos en el mapa.
+- **The Labyrinth** lleva una guía: eliges la cámara en la que has aparecido y ves los pasos para salir de ella, con las fotos de la wiki al lado y la ruta a cada salida sobre el plano.
 - **Filtros** enciende o apaga las salidas de PMC y de Scav, los pasos a otros mapas, las cerraduras, las palancas y los jefes.
 - Una salida rellena está abierta sin más. Una hueca pide algo, y al pasar el ratón dice qué.
+- **Te conviene** señala el mapa en el que más avanzas con lo que ya tienes. En cada mapa se lee qué misiones puedes terminar y cuáles se abren después.
 
 <br clear="both">
 
@@ -58,6 +60,8 @@ Solo los iconos de lo que te falta, con la cantidad. El dibujo de la esquina dic
 ![Pantalla Objetos: cuadrícula de iconos con la cantidad que falta de cada uno y la ficha de una llave abierta](docs/capturas/objetos.png)
 
 <img src="docs/capturas/como-conseguirlo.png" alt="Ficha de la mira REAP-IR: misiones que la piden, cómo fabricarla en el Workbench y el trueque con Mechanic" width="300" align="right">
+
+**No vender** enseña lo que te van a pedir las misiones, de lo más próximo a lo más lejano, para que no lo vendas antes de tiempo.
 
 Al pulsar uno ves qué misión o módulo lo pide y **cómo conseguirlo**:
 
@@ -94,12 +98,22 @@ Viene apagado y se activa en **Personaje**. El programa lee los registros que el
 
 - marca las misiones cuando las entregas o las fallas, también las que ya hayas hecho esta temporada;
 - enseña cuáles tienes en curso y avisa de las que aún no has aceptado;
-- abre el mapa al entrar en una raid.
+- abre el mapa al entrar en una raid;
+- pone arriba el tiempo que queda y avisa cuando se abre una salida, puede llegar el tren o faltan 10 y 5 minutos.
 
-Los objetivos sueltos no aparecen en los registros, así que se marcan a mano. Las misiones diarias no cuentan. Lo que corrijas no se vuelve a marcar solo.
+Los objetivos sueltos no aparecen en los registros, así que se marcan a mano. Las misiones diarias no cuentan. Lo que corrijas no se vuelve a marcar solo. El reloj es aproximado: cuenta desde que los registros dicen que empieza la raid. Con el Scav entras a mitad, así que solo dice cuánto llevas dentro.
 
 > [!IMPORTANT]
 > Solo abre esos archivos de texto para leerlos: no toca el juego ni envía nada fuera. Battlestate no ha dicho si lo permite, así que actívalo solo si te parece bien.
+
+## Tu posición en el plano
+
+También viene apagada y se activa en **Personaje**. Al hacer una captura de pantalla en la raid, el plano te señala con una flecha hacia donde miras y elige la planta, el Resort, los Dorms o la cámara de The Labyrinth en la que estás. Se actualiza con cada captura.
+
+El juego escribe la posición en el nombre de la captura. El programa solo lee ese nombre: no abre la imagen ni la borra. El mapa lo sabe por el marcado automático; sin él, usa el que tengas a la vista.
+
+> [!IMPORTANT]
+> Battlestate tampoco ha dicho si permite esto. Actívalo solo si te parece bien.
 
 ## ¿Es para ti?
 
@@ -148,6 +162,7 @@ Está escrito en Rust con [egui](https://github.com/emilk/egui). En [docs/desarr
 - **[Wiki oficial](https://escapefromtarkov.fandom.com)**: qué misiones están vigentes y en qué orden, niveles de lealtad, guías, y qué salidas tiene cada mapa y qué piden. Textos e imágenes con licencia CC BY-NC-SA.
 - **[tarkov.dev](https://tarkov.dev)**: objetivos y su posición, objetos, recompensas, hideout, precios, trueques, fabricación y textos en español. También los planos de The Lab, The Labyrinth e Icebreaker, con los colores cambiados. Los búnkeres de Reserve están dibujados a partir de sus imágenes.
 - **[tarkov-dev-svg-maps](https://github.com/the-hideout/tarkov-dev-svg-maps)**, por Shebuka y colaboradores: los demás planos, con los colores cambiados. CC BY-NC-SA 4.0; su licencia prohíbe usarlos en trampas.
+- **[re3mr](https://re3mr.com)**: su mapa de The Labyrinth, que publica la wiki, señala las trampas que rodean las rutas. CC BY-NC-SA 4.0.
 - **[Source Serif 4](https://github.com/adobe-fonts/source-serif)** y **[Source Sans 3](https://github.com/adobe-fonts/source-sans)**, de Adobe: las letras. OFL (`assets/*-OFL.txt`).
 
 El código tiene licencia [MIT](LICENSE). No cubre lo de la lista de arriba ni las imágenes del juego que salen en las capturas, que siguen con la suya.

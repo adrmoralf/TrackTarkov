@@ -146,20 +146,11 @@ fn tones(slug: &str) -> &'static str {
 .land{fill:#4a8a62}.water{fill:#4f9fc4}.cement{fill:#4a4d4e}.tarmac{fill:#35383b}.building{fill:#232629;stroke:#cfc79d;stroke-width:1.1}\
 .floor{fill:#7b7a6b}.map_border{stroke:#cfc79d;stroke-width:1.4}.shadow{fill:#000;fill-opacity:.25}",
         "streets-of-tarkov" => "\
-.land{fill:#5f8a63}.cement{fill:#6b6d6b}.tarmac{fill:#4a4c4c}.gravel{fill:#8d8468}.building{stroke:#232624}\
-.floor{fill:#efe9d8;fill-opacity:.22}",
+.cement{fill:#7f8580}.tarmac{fill:#474c4f}.gravel{fill:#b3a37c}.building{fill:#8f7a5c;stroke:#2f2d28;stroke-width:.7}\
+.floor{fill:#d99f5e;fill-opacity:1}.stairs{fill-opacity:1}.danger,.danger_small{fill-opacity:.3}",
         _ => "",
     }
 }
-
-/// Un color por barrio de Streets, como en la wiki: izquierda, arriba, derecha y abajo, de 0 a 1.
-/// Se pinta cada uno aparte: con un patrón, resvg tarda el triple.
-const DISTRICTS: [([f32; 4], &str); 4] = [
-    ([0.0, 0.0, 0.52, 0.655], ".building{fill:#66b98d}"),
-    ([0.52, 0.0, 1.0, 0.601], ".building{fill:#6da9d2}"),
-    ([0.52, 0.601, 1.0, 1.0], ".building{fill:#d99658}"),
-    ([0.0, 0.655, 0.52, 1.0], ".building{fill:#c8698c}"),
-];
 
 /// Lado mayor de un plano: aguanta el zoom y lo admite cualquier tarjeta gráfica.
 const PLAN_SIDE: f32 = 4096.0;
@@ -202,27 +193,15 @@ fn plan(slug: &str, svg: &str, layer: &str, part: Option<[f32; 4]>) -> Option<Co
         image_href: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _, _| None), resolve_string: Box::new(|_, _, _| None) },
     };
     let (head, body) = clean.split_at(at);
-    let tree = |css: &str| {
-        let svg = format!("{head}<style>{PLAN_CSS}{}{css}{extra}</style>{body}", tones(slug));
-        usvg::Tree::from_str(&svg, &usvg::Options::default(), &closed).ok()
-    };
-    let all = tree("")?.size();
+    let svg = format!("{head}<style>{PLAN_CSS}{}{extra}</style>{body}", tones(slug));
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &closed).ok()?;
+    let all = tree.size();
     let [a, b, c, d] = part.unwrap_or([0.0, 0.0, 1.0, 1.0]);
     let (w, h) = (all.width() * (c - a), all.height() * (d - b));
     let k = if part.is_some() { PART_SIDE } else { PLAN_SIDE } / w.max(h);
     let mut out = tiny_skia::Pixmap::new((w * k).round() as u32, (h * k).round() as u32)?;
     let look = tiny_skia::Transform::from_scale(k, k).post_translate(-a * all.width() * k, -b * all.height() * k);
-    if slug == "streets-of-tarkov" {
-        for ([a, b, c, d], css) in DISTRICTS {
-            let on = |share: f32, side: u32| (share * side as f32).round() as u32;
-            let (x, y) = (on(a, out.width()), on(b, out.height()));
-            let mut piece = tiny_skia::Pixmap::new(on(c, out.width()) - x, on(d, out.height()) - y)?;
-            resvg::render(&tree(css)?, look.post_translate(-(x as f32), -(y as f32)), &mut piece.as_mut());
-            out.draw_pixmap(x as i32, y as i32, piece.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
-        }
-    } else {
-        resvg::render(&tree("")?, look, &mut out.as_mut());
-    }
+    resvg::render(&tree, look, &mut out.as_mut());
     Some(ColorImage::from_rgba_premultiplied([out.width() as usize, out.height() as usize], out.data()))
 }
 
@@ -388,9 +367,7 @@ mod tests {
         let main = plan("customs", SVG, "", None).unwrap();
         assert_eq!((dot(&main, 0.2, 0.5), dot(&main, 0.8, 0.5)), (rgb(0x6f, 0x93, 0x6e), rgb(0xd8, 0xcd, 0xb4)));
         assert_eq!(dot(&plan("interchange", SVG, "", None).unwrap(), 0.2, 0.5), rgb(0x2f, 0x4d, 0x3c));
-        let wide = SVG.replace("land", "building");
-        assert_eq!(dot(&plan("streets-of-tarkov", &wide, "", None).unwrap(), 0.2, 0.9), rgb(0xc8, 0x69, 0x8c));
-        assert_eq!(dot(&plan("streets-of-tarkov", &wide, "", None).unwrap(), 0.2, 0.1), rgb(0x66, 0xb9, 0x8d));
+        assert_eq!(dot(&plan("streets-of-tarkov", SVG, "", None).unwrap(), 0.7, 0.5), rgb(0xd9, 0x9f, 0x5e));
         assert_eq!(dot(&plan("customs", SVG, "-First_Floor", None).unwrap(), 0.8, 0.5).a(), 0);
         assert_eq!(dot(&plan("customs", SVG, "Second_Floor", None).unwrap(), 0.8, 0.5), rgb(0x5a, 0x9c, 0xc6));
     }

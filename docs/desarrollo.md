@@ -11,10 +11,12 @@
 | `src/progress.rs` | Progreso, requisitos y objetos necesarios |
 | `src/logs.rs` | Lectura de los registros del juego |
 | `src/auto.rs` | Qué se marca con ellos |
+| `src/shots.rs` | Posición del jugador, por el nombre de las capturas |
 | `src/update.rs` | Versiones nuevas del programa |
 | `src/market.rs` | Comprar, cambiar o fabricar un objeto |
-| `src/raid.rs` | Qué hacer y qué llevar en cada mapa |
+| `src/raid.rs` | Qué hacer y qué llevar en cada mapa, cuál conviene y avisos de la raid |
 | `src/images.rs` | Imágenes y planos |
+| `src/labyrinth.rs` | Pasos y rutas para salir de The Labyrinth |
 | `src/ui/` | Interfaz (`theme.rs` tiene los colores) |
 
 El diseño está descrito en [DESIGN.md](../DESIGN.md).
@@ -23,7 +25,7 @@ El diseño está descrito en [DESIGN.md](../DESIGN.md).
 
 Se usan los datos de temporada de tarkov.dev: las misiones, salidas y precios no son los del modo normal, y el mercado va en euros. Se comprueban al abrir el programa y cada hora, y solo se descarga lo que ha cambiado.
 
-La variable `TRACKTARKOV_DIR` cambia la carpeta donde se guarda todo (`%APPDATA%\TrackTarkov`). Solo puede haber una ventana abierta a la vez. En reposo, la ventana no se redibuja.
+La variable `TRACKTARKOV_DIR` cambia la carpeta donde se guarda todo (`%APPDATA%\TrackTarkov`). Solo puede haber una ventana abierta a la vez. En reposo, la ventana no se redibuja; con el reloj de la raid, una vez por segundo.
 
 ## Pruebas
 

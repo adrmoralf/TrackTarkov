@@ -144,20 +144,95 @@ pub fn plan(cat: &Catalog, p: &Progress, d: &Derived, map: &str) -> Raid {
     raid
 }
 
+/// Lo que se saca de ir a un mapa con lo que ya se tiene.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Outlook {
+    /// Misiones con algo que hacer allí y para las que se lleva todo, y todas las que hay.
+    pub ready: usize,
+    pub all: usize,
+    /// Las que se pueden dejar terminadas.
+    pub ends: Vec<usize>,
+    /// Las que se abren al terminarlas.
+    pub opens: Vec<usize>,
+}
+
+impl Outlook {
+    pub fn score(&self) -> usize {
+        self.ready + self.ends.len() + self.opens.len()
+    }
+}
+
+/// Más bajas que estas no se dan por hechas en una sola raid.
+const KILLS: u32 = 5;
+
+pub fn outlook(cat: &Catalog, p: &Progress, d: &Derived, map: &str) -> Outlook {
+    let raid = plan(cat, p, d, map);
+    let ready: Vec<&Stop> = raid.stops.iter().filter(|s| s.ready).collect();
+    let ends: Vec<usize> = ready.iter().filter(|s| {
+        let t = &cat.tasks[s.task];
+        t.objectives.iter().enumerate().filter(|(_, o)| !o.optional && p.objective(o) < o.count).all(|(k, o)| {
+            if s.goals.contains(&k) { o.kind != "shoot" || o.count - p.objective(o) <= KILLS } else { can_hand_in(p, o) }
+        })
+    }).map(|s| s.task).collect();
+    let mut opens = Vec::new();
+    if !ends.is_empty() {
+        let mut then = p.clone();
+        for i in &ends {
+            then.complete(cat, &cat.tasks[*i].id);
+        }
+        let after = Derived::new(cat, &then);
+        opens.extend((0..cat.tasks.len()).filter(|&i| d.visible[i] && matches!(d.status[i], Status::Locked(_)) && after.status[i] == Status::Available));
+    }
+    Outlook { ready: ready.len(), all: raid.stops.len(), ends, opens }
+}
+
+/// Algo que pasa en la raid a una hora fija.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Call {
+    /// Segundos desde que empieza.
+    pub at: i64,
+    /// Lo que se avisa al llegar.
+    pub now: String,
+    /// Lo que se cuenta hasta entonces, seguido del tiempo. Vacío, nada.
+    pub until: String,
+}
+
+/// Los avisos de un mapa, por orden: salidas que se abren, trenes y el final.
+pub fn calls(map: &MapInfo) -> Vec<Call> {
+    let end = i64::from(map.minutes) * 60;
+    let first = |text: &str, start: &str| text.strip_prefix(start)?.split(' ').next()?.parse::<i64>().ok();
+    let mut out: Vec<Call> = map.exits.iter().filter(|e| e.pmc).flat_map(|e| e.needs.iter().map(move |n| (&e.name.en, &n.en))).filter_map(|(name, need)| {
+        if let Some(n) = first(need, "Only available ") {
+            return Some(Call { at: n * 60, now: format!("{name} ya está abierta"), until: format!("{name} abre en") });
+        }
+        let n = first(need, "Arrives with ")?;
+        Some(Call { at: end - n * 60, now: format!("{name} puede llegar desde ahora, y espera 7 minutos"), until: format!("{name}, como pronto en") })
+    }).collect();
+    out.extend([10, 5].map(|n| Call { at: end - n * 60, now: format!("Quedan {n} minutos de raid"), until: String::new() }));
+    out.retain(|c| c.at > 0 && c.at < end);
+    out.sort_by_key(|c| c.at);
+    out
+}
+
+/// Ese objetivo se cierra hablando con el comerciante.
+fn can_hand_in(p: &Progress, o: &Objective) -> bool {
+    match o.kind.as_str() {
+        "findItem" | "giveQuestItem" => true,
+        "giveItem" => {
+            let s = stock(p, stock_key(o));
+            (if o.fir { s.fir } else { s.fir + s.other }) >= o.count - p.objective(o)
+        }
+        _ => false,
+    }
+}
+
 /// Misiones a las que solo les queda hablar con el comerciante.
 pub fn to_hand_in(cat: &Catalog, p: &Progress, d: &Derived) -> Vec<usize> {
     let ready = |t: &Task| {
         let mut any = false;
         t.objectives.iter().filter(|o| !o.optional && p.objective(o) < o.count).all(|o| {
             any = true;
-            match o.kind.as_str() {
-                "findItem" | "giveQuestItem" => true,
-                "giveItem" => {
-                    let s = stock(p, stock_key(o));
-                    (if o.fir { s.fir } else { s.fir + s.other }) >= o.count - p.objective(o)
-                }
-                _ => false,
-            }
+            can_hand_in(p, o)
         }) && !t.objectives.is_empty() && (any || t.objectives.iter().any(|o| p.objective(o) > 0))
     };
     (0..cat.tasks.len()).filter(|&i| d.visible[i] && d.status[i] == Status::Available && ready(&cat.tasks[i])).collect()
@@ -219,6 +294,45 @@ mod tests {
         let r = run(&c, &p, "Customs");
         assert_eq!(need(&r), [("ms".into(), 1, 3), ("llave".into(), 1, 1)]);
         assert!(r.stops[0].ready && !r.stops[1].ready);
+    }
+
+    #[test]
+    fn a_map_is_worth_what_it_finishes_and_opens() {
+        let need = |id: &str| vec![Prereq { task: id.into(), status: vec!["complete".into()], faction: None }];
+        let kills = |id: &str, n| Objective { count: n, ..goal(id, "shoot", &["Customs"]) };
+        let locked = Objective { keys: vec![vec!["llave".into()]], ..goal("c1", "visit", &["Customs"]) };
+        let (c, mut p) = setup(vec![
+            task("a", vec![goal("a1", "visit", &["Customs"]), goal("a2", "giveQuestItem", &[])]),
+            task("b", vec![goal("b1", "visit", &["Customs"]), goal("b2", "visit", &["Woods"])]),
+            task("c", vec![locked]),
+            task("d", vec![kills("d1", 15)]),
+            Task { prereqs: need("a"), ..task("e", vec![goal("e1", "visit", &["Woods"])]) },
+            Task { prereqs: need("e"), ..task("f", vec![]) },
+        ]);
+        let look = |p: &Progress, map: &str| outlook(&c, p, &Derived::new(&c, p), map);
+        let o = look(&p, "Customs");
+        assert_eq!((o.ready, o.all, o.ends.clone(), o.opens.clone()), (3, 4, vec![0], vec![4]));
+        assert_eq!((o.score(), look(&p, "Woods").score()), (5, 1));
+        p.stock.insert("llave".into(), Stock { fir: 0, other: 1 });
+        p.set_objective(&c.tasks[3].objectives[0], 11);
+        assert_eq!(look(&p, "Customs").ends, [0, 2, 3]);
+        assert_eq!(look(&p, "Factory"), Outlook::default());
+    }
+
+    #[test]
+    fn a_raid_has_its_warnings() {
+        let exit = |name: &str, need: &str, pmc| Exit { name: Text::same(name), x: 0.0, z: 0.0, y: None, pmc, scav: !pmc, needs: vec![Text::same(need)], item: None, fee: 0 };
+        let map = MapInfo {
+            name: "x".into(), ids: vec![], minutes: 40, players: String::new(), places: vec![], plan: None, detail: None,
+            exits: vec![
+                exit("Train", "Arrives with 16 to 12 minutes left and stays 7", true), exit("Way Up", "Only available 15 min after raid start", true),
+                exit("Scav", "Only available 5 min after raid start", false), exit("Otra", "You need Paracord", true),
+            ],
+        };
+        let list = calls(&map);
+        assert_eq!(list.iter().map(|c| c.at / 60).collect::<Vec<_>>(), [15, 24, 30, 35]);
+        assert_eq!((list[0].now.as_str(), list[0].until.as_str()), ("Way Up ya está abierta", "Way Up abre en"));
+        assert_eq!(list[3].now, "Quedan 5 minutos de raid");
     }
 
     #[test]

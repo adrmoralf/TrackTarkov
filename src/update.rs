@@ -63,7 +63,7 @@ pub fn check(ctx: eframe::egui::Context) -> Receiver<Msg> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         if let Ok(exe) = std::env::current_exe() {
-            tidy(&exe);
+            std::thread::spawn(move || tidy(&exe, Duration::from_millis(500)));
         }
         let _ = tx.send(look(current()).map_or_else(Msg::Failed, Msg::Checked));
         ctx.request_repaint();
@@ -161,9 +161,17 @@ fn swap(exe: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-fn tidy(exe: &Path) {
+/// Borra lo que queda de la actualización. El programa viejo puede tardar en cerrarse, y hasta
+/// entonces Windows no lo suelta: se insiste un rato.
+fn tidy(exe: &Path, wait: Duration) {
     for ext in ["nuevo", "anterior"] {
-        let _ = fs::remove_file(exe.with_extension(ext));
+        let old = exe.with_extension(ext);
+        for _ in 0..20 {
+            match fs::remove_file(&old) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(wait),
+                _ => break,
+            }
+        }
     }
 }
 
@@ -257,7 +265,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&exe).unwrap(), new);
             assert!(exe.with_extension("anterior").exists());
         }
-        tidy(&exe);
+        tidy(&exe, Duration::ZERO);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }

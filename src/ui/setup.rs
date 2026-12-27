@@ -1,6 +1,6 @@
 //! Datos del personaje: primera apertura, cambios y temporada nueva.
 use super::theme::*;
-use crate::{images::Images, logs, model::*, progress::*};
+use crate::{images::Images, logs, model::*, progress::*, shots};
 use eframe::egui::*;
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -24,6 +24,8 @@ pub struct State {
     folder: String,
     /// Dónde están los registros del juego, si se han encontrado.
     logs: Option<PathBuf>,
+    shots: bool,
+    shots_folder: String,
     stations: BTreeMap<String, u8>,
     confirm: bool,
 }
@@ -34,6 +36,7 @@ impl State {
             editing, faction: p.faction.clone(), level: p.level, refs: p.refs_builders,
             advanced: p.advanced_hideout, still: p.still, stations: p.stations.clone(), confirm: false,
             auto: p.auto.on, folder: p.auto.folder.clone(), logs: if p.auto.on { logs::find(&p.auto.folder) } else { None },
+            shots: p.auto.shots, shots_folder: p.auto.shots_folder.clone(),
         }
     }
 
@@ -45,6 +48,8 @@ impl State {
         p.still = self.still;
         p.auto.on = self.auto;
         p.auto.folder = self.folder.trim().to_owned();
+        p.auto.shots = self.shots;
+        p.auto.shots_folder = self.shots_folder.trim().to_owned();
         if !self.auto {
             p.auto.stop();
         }
@@ -110,7 +115,7 @@ impl State {
 
                         section(ui, "Marcado automático");
                         let mut look = toggle(ui, &mut self.auto, "Marcar las misiones leyendo los registros del juego").changed();
-                        ui.label(muted("Cuando entregas una misión en el juego, se marca aquí. Al entrar en una raid, se abre su mapa. Los objetivos sueltos se siguen marcando a mano."));
+                        ui.label(muted("Cuando entregas una misión en el juego, se marca aquí. Al entrar en una raid, se abre su mapa y arriba sale cuánto queda, más o menos. Los objetivos sueltos se siguen marcando a mano."));
                         ui.label(muted("Solo lee los archivos de texto que el juego deja en su carpeta Logs. Battlestate no ha dicho si lo permite: actívalo solo si te parece bien."));
                         if self.auto {
                             ui.horizontal(|ui| {
@@ -124,6 +129,23 @@ impl State {
                                 Some(p) => ui.label(muted(format!("Registros encontrados en {}", p.display()))),
                                 None => ui.label(RichText::new("No encuentro los registros. Escribe la carpeta donde está instalado el juego.").color(AMBER)),
                             };
+                        }
+
+                        section(ui, "Dónde estoy");
+                        toggle(ui, &mut self.shots, "Señalar mi posición en el plano al hacer una captura");
+                        ui.label(muted("Pulsa en la raid la tecla de captura del juego, que suele ser Impr Pant, y el plano te señala con una flecha hacia donde miras. Se actualiza con cada captura."));
+                        ui.label(muted("El juego escribe la posición en el nombre de la captura, y solo se lee ese nombre. Battlestate no ha dicho si lo permite: actívalo solo si te parece bien."));
+                        if self.shots {
+                            ui.horizontal(|ui| {
+                                ui.label("Carpeta de las capturas");
+                                ui.add(TextEdit::singleline(&mut self.shots_folder).hint_text("La del juego").desired_width(420.0));
+                            });
+                            // Buscarla pregunta a Windows: no en cada fotograma.
+                            let known = Id::unique("carpeta de capturas");
+                            let (asked, path) = ui.data(|d| d.get_temp::<(String, PathBuf)>(known)).filter(|k| k.0 == self.shots_folder)
+                                .unwrap_or_else(|| (self.shots_folder.clone(), shots::place(&self.shots_folder)));
+                            ui.label(muted(if path.is_dir() { format!("Capturas en {}", path.display()) } else { format!("Se espera a que aparezca {}", path.display()) }));
+                            ui.data_mut(|d| d.insert_temp(known, (asked, path)));
                         }
 
                         section(ui, "Aspecto");
@@ -157,7 +179,7 @@ impl State {
                             }
                         }
                         section(ui, "Créditos");
-                        ui.label(muted("Misiones y guías: wiki oficial de Escape from Tarkov (CC BY-NC-SA). Objetivos, objetos y hideout: tarkov.dev. Planos: tarkov-dev-svg-maps, por Shebuka y colaboradores (CC BY-NC-SA 4.0), con los colores cambiados. Búnkeres de Reserve: a partir de tarkov.dev. Letras: Source Serif 4 y Source Sans 3, de Adobe (OFL)."));
+                        ui.label(muted("Misiones y guías: wiki oficial de Escape from Tarkov (CC BY-NC-SA). Objetivos, objetos y hideout: tarkov.dev. Planos: tarkov-dev-svg-maps, por Shebuka y colaboradores (CC BY-NC-SA 4.0), con los colores cambiados. Búnkeres de Reserve: a partir de tarkov.dev. Trampas de The Labyrinth: mapa de re3mr (CC BY-NC-SA 4.0). Letras: Source Serif 4 y Source Sans 3, de Adobe (OFL)."));
                         ui.horizontal(|ui| {
                             ui.hyperlink_to("Wiki", "https://escapefromtarkov.fandom.com");
                             ui.hyperlink_to("tarkov.dev", "https://tarkov.dev");
@@ -173,6 +195,10 @@ impl State {
 
 #[cfg(test)]
 impl State {
+    pub fn set_shots(&mut self, folder: &str) {
+        self.shots_folder = folder.to_owned();
+    }
+
     pub fn set_folder(&mut self, folder: &str) {
         self.folder = folder.to_owned();
         self.logs = logs::find(folder);

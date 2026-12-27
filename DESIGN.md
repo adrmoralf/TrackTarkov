@@ -66,7 +66,7 @@ Es sobria a propósito: el usuario pidió algo elegante y serio en lugar de la v
 
 **Regla del oro:** si no falta nada, no hay oro en la pantalla.
 
-**Planos:** usan tonos parecidos a los de los mapas de la wiki, con el terreno verde, el agua azul y los edificios ocres. Algunos mapas cambian la base: Reserve lleva edificios amarillos, Interchange es verde oscuro, Factory y The Lab son grises, Ground Zero tiene edificios negros con borde claro y Streets, un color por barrio. Las marcas llevan borde oscuro para leerse sobre cualquiera.
+**Planos:** usan tonos parecidos a los de los mapas de la wiki, con el terreno verde, el agua azul y los edificios ocres. Algunos mapas cambian la base: Reserve lleva edificios amarillos, Interchange es verde oscuro, Factory y The Lab son grises, Ground Zero tiene edificios negros con borde claro y Streets lleva en ocre lo que se puede visitar y en marrón apagado lo que es solo fachada. Las marcas llevan borde oscuro para leerse sobre cualquiera.
 
 ## Typography
 
@@ -95,6 +95,11 @@ Esquinas poco redondas y casillas cuadradas. En el plano, un número relleno es 
 - **Plano del hideout (`hideout.rs`):** habitaciones con paredes, puertas y pasillos. Hondo si no está construido, ficha si lo está, borde claro el elegido. Una flecha clara indica que se puede subir ya.
 - **Plantas (`raid.rs`, `column`):** una columna de botones entre la lista de mapas y el plano, con la más alta arriba. El número es cuántas de tus misiones pasan por esa planta. Al elegir una, las marcas de las demás se apagan. Solo en los mapas donde cambia algo importante.
 - **Plano de un sitio (Resort y Dorms):** un recuadro con su nombre en el mapa; al pulsarlo, el mismo dibujo de cerca, con la planta elegida en claro y lo demás apagado. Las cerraduras llevan su número sobre una placa oscura. Las primeras filas de la columna eligen mapa o sitio y las demás, la planta.
+- **Guía de The Labyrinth (`labyrinth.rs`):** en la columna de la derecha, las cinco cámaras; la elegida se abre con sus pasos y miniaturas de la wiki, que crecen al pasar el ratón. Sus números van en círculos para no confundirlos con las misiones. En el plano, la ruta a The Way Up es azul y la de Ariadne's Path, dorada y a trazos, porque pide una llave.
+- **Reloj (`show_clock`):** en la barra, a la izquierda de los iconos. La cifra es lo más grande y pasa a rojo en los últimos 5 minutos. Si cabe, delante va lo siguiente que se abre. Los avisos salen abajo, como los demás, y duran 20 segundos.
+- **El jugador (`person`):** círculo verde con una punta hacia donde mira y «Tú» al lado. Va encima de todo.
+- **Te conviene (`maps`, `advice`):** el mapa recomendado va el primero, separado por una línea. El motivo se lee encima de las misiones.
+- **No vender (`items::later`):** los mismos iconos, en grupos por lo cerca que está la misión.
 - **Nada de fotos en los planos:** lo que solo está en imágenes se dibuja como suelo y paredes (`images.rs`, `draw`).
 - **Fila (`row_fill`):** línea fina al pie; relleno al pasar el ratón o elegirla.
 - **Casilla (`check`):** marca algo como hecho con un clic. Siempre sale el aviso con Deshacer.
@@ -110,7 +115,7 @@ Las piezas están en `theme.rs`: `since`, `ease`, `pop`, `flip`, `glide` y `chas
 - La pantalla entra desde el lado de su pestaña y el fondo de la pestaña elegida se desliza hasta ella.
 - Al abrir un mapa aparece el plano y luego saltan las marcas, una tras otra. Los botones de zoom mueven la vista poco a poco.
 - Marcar algo hecho lanza una onda; las barras y los puntos de nivel se llenan.
-- **Todas acaban**, en menos de un segundo. En reposo la ventana no se redibuja, porque hay un juego al lado.
+- **Todas acaban**, en menos de un segundo. En reposo la ventana no se redibuja, porque hay un juego al lado; con el reloj, una vez por segundo.
 - «Quitar las animaciones», en Personaje, las deja en cero.
 
 ## Do's and Don'ts

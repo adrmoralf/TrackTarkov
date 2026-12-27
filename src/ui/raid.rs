@@ -1,6 +1,6 @@
 //! Próxima raid: el plano, qué hacer allí y lo que hay que llevar.
-use super::{Action, Ctx, theme::*};
-use crate::{model::*, raid::{self, Raid, Stop}};
+use super::{Action, Ctx, labyrinth as maze, theme::*};
+use crate::{labyrinth::{self, CHAMBERS}, model::*, raid::{self, Outlook, Raid, Stop}, shots::Fix};
 use eframe::egui::*;
 use std::sync::Arc;
 
@@ -19,11 +19,17 @@ pub struct State {
     marks: Option<f64>,
     /// El plano del sitio aparte, en lugar del mapa entero.
     detail: bool,
+    /// La cámara de The Labyrinth en la que se ha aparecido.
+    chamber: Option<usize>,
+    /// Dónde se ha hecho la última captura, a qué hora y en qué mapa.
+    here: Option<(Fix, u64, String)>,
+    /// Todavía no se ha llevado la vista hasta ese punto.
+    follow: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { hover: None, zoom: 1.0, pan: Vec2::ZERO, shown: String::new(), floor: 0, goal: None, opened: 0.0, drawn: (String::new(), 0.0), marks: None, detail: false }
+        Self { hover: None, zoom: 1.0, pan: Vec2::ZERO, shown: String::new(), floor: 0, goal: None, opened: 0.0, drawn: (String::new(), 0.0), marks: None, detail: false, chamber: None, here: None, follow: false }
     }
 }
 
@@ -42,16 +48,49 @@ enum View {
 }
 
 impl State {
+    /// Señala dónde está el jugador y elige el plano y la planta. `false`: ese punto no es de este mapa.
+    pub fn locate(&mut self, map: &MapInfo, fix: Fix) -> bool {
+        let Some(plan) = &map.plan else { return false };
+        let (u, v) = plan.place(fix.x, fix.z);
+        if !(-0.1..1.1).contains(&u) || !(-0.1..1.1).contains(&v) {
+            return false;
+        }
+        if self.shown != map.name {
+            *self = Self { shown: map.name.clone(), ..Default::default() };
+        }
+        let site = map.detail.as_ref().filter(|d| d.plan.shows(fix.x, fix.z));
+        self.pick(if site.is_some() { View::Detail } else { View::Whole });
+        self.floor = site.map_or(plan, |d| &d.plan).level(fix.x, fix.z, Some(fix.y)).unwrap_or(0);
+        if map.name == labyrinth::MAP && self.chamber.is_none() {
+            let far = |i: &usize| { let (x, z) = CHAMBERS[*i].way_up[0]; (x - fix.x).hypot(z - fix.z) };
+            self.chamber = (0..CHAMBERS.len()).filter(|i| far(i) < NEAR).min_by(|a, b| far(a).total_cmp(&far(b)));
+        }
+        self.here = Some((fix, now(), map.name.clone()));
+        self.follow = true;
+        true
+    }
+
+    /// La raid ha acabado: ya no está ahí.
+    pub fn forget(&mut self) {
+        self.here = None;
+    }
+
     pub fn show(&mut self, ui: &mut Ui, cx: &mut Ctx) {
         let mut all: Vec<(&MapInfo, Raid)> = cx.cat.atlas.iter().map(|m| (m, raid::plan(cx.cat, cx.p, cx.d, &m.name))).collect();
+        let worth = |m: &MapInfo| cx.look.get(&m.name).map_or(0, Outlook::score);
         all.sort_by(|a, b| b.1.stops.len().cmp(&a.1.stops.len()).then_with(|| a.0.name.cmp(&b.0.name)));
+        // El que más conviene, el primero; los demás, por el número que enseñan.
+        if let Some(best) = (0..all.len()).rev().max_by_key(|i| worth(all[*i].0)) {
+            all[..=best].rotate_right(1);
+        }
         let at = all.iter().position(|(m, _)| m.name == cx.p.raid_map).unwrap_or(0);
         let Some((map, now)) = all.get(at) else {
             CentralPanel::default().frame(panel(BG, 20)).show(ui, |ui| ui.label("Todavía no hay datos de los mapas. Pulsa Actualizar."));
             return;
         };
         if self.shown != map.name {
-            *self = Self { shown: map.name.clone(), opened: clock(ui.ctx()), ..Default::default() };
+            let here = self.here.take();
+            *self = Self { shown: map.name.clone(), opened: clock(ui.ctx()), here, ..Default::default() };
         }
 
         let side = (ui.available_width() * 0.27).clamp(310.0, 470.0);
@@ -169,6 +208,12 @@ impl State {
             self.goal = None;
         }
         self.pan += r.drag_delta();
+        let me = self.here.as_ref().filter(|h| h.2 == map.name && age(h.1) < STALE).map(|h| (h.0, h.1));
+        if std::mem::take(&mut self.follow) && self.zoom > 1.0 && let Some((f, _)) = me {
+            let uv = (Pos2::from(plan.place(f.x, f.z)) - view.min) / view.size() - Vec2::splat(0.5);
+            let to = (-(fit * self.zoom) * uv).clamp(-slack(self.zoom), slack(self.zoom));
+            self.goal = Some((self.zoom, to));
+        }
         if let Some(g) = self.goal && chase(&ctx, &mut self.zoom, &mut self.pan, g) {
             self.goal = None;
         }
@@ -212,6 +257,15 @@ impl State {
         if let Some(text) = trouble {
             p.text(rect.center(), Align2::CENTER_CENTER, text, medium(16.0), TEXT);
         }
+        // En The Labyrinth, por dónde se sale desde la cámara elegida.
+        let in_maze = map.name == labyrinth::MAP && self.marks.is_some();
+        let chamber = self.chamber.filter(|_| in_maze).map(|i| &CHAMBERS[i]);
+        if let Some(c) = chamber {
+            for (road, dashed) in [(c.way_up, false), (c.ariadne, true)] {
+                let line: Vec<Pos2> = road.iter().map(|(x, z)| to(*x, *z)).collect();
+                maze::road(&p, &line, dashed);
+            }
+        }
         // Con una planta elegida, las marcas de las demás se apartan.
         let same = |x: f32, z: f32, y: Option<f32>| (self.floor == 0 && !self.detail) || plan.level(x, z, y).is_none_or(|l| l == self.floor);
         let story = |x: f32, z: f32, y: Option<f32>| plan.level(x, z, y).filter(|_| !plan.floors.is_empty()).map(|l| plan.floor(l).name.as_str());
@@ -253,6 +307,29 @@ impl State {
         if !plan.key.starts_with(TILES) {
             credit.on_hover_text("De tarkov-dev-svg-maps, por Shebuka y colaboradores. Licencia CC BY-NC-SA 4.0. Colores cambiados.");
         }
+
+        // Sus pasos o, sin cámara elegida, los cinco sitios donde se aparece.
+        let mut discs: Vec<(usize, Pos2)> = Vec::new();
+        let mut spots: Vec<(usize, &labyrinth::Spot)> = Vec::new();
+        if let Some(c) = chamber {
+            for (n, s) in c.steps.iter().enumerate() {
+                for q in s.spots {
+                    if let Some((x, z)) = q.at {
+                        discs.push((n, to(x, z)));
+                        spots.push((n, q));
+                    }
+                }
+            }
+            spread(&mut discs, 17.0);
+        } else if in_maze {
+            discs.extend(CHAMBERS.iter().enumerate().map(|(i, c)| (i, to(c.way_up[0].0, c.way_up[0].1))));
+        }
+        let size = if chamber.is_some() { 8.5 } else { 13.0 };
+        busy.extend(discs.iter().map(|(_, c)| Rect::from_center_size(*c, Vec2::splat(size * 2.0))));
+
+        // El jugador va encima de todo, y nadie escribe sobre él.
+        let me = me.map(|(f, when)| (f, when, to(f.x, f.z)));
+        busy.extend(me.map(|m| Rect::from_center_size(m.2, Vec2::splat(26.0))));
 
         // Las marcas van debajo de los objetivos. Primero se colocan todas y luego los
         // nombres, por orden de importancia, donde quede un hueco.
@@ -306,6 +383,15 @@ impl State {
                 write(&ink, rect, &mut busy, c, &around, name, medium(13.0), color, self.detail);
             }
         }
+        if let Some((_, when, c)) = me {
+            let text = match age(when) / 60 {
+                0 => "Tú".to_owned(),
+                n => format!("Tú, hace {n} min"),
+            };
+            let s = p.layout_no_wrap(text.clone(), bold(14.0), GREEN).size();
+            let around = [vec2(15.0, -s.y / 2.0), vec2(-15.0 - s.x, -s.y / 2.0), vec2(-s.x / 2.0, 14.0), vec2(-s.x / 2.0, -15.0 - s.y)];
+            write(&p, rect, &mut busy, c, &around, &text, bold(14.0), GREEN, true);
+        }
         // El sitio que tiene plano propio se puede pulsar.
         let pointer = r.hover_pos();
         let door = map.detail.as_ref().filter(|_| !self.detail).map(|d| (d, Rect::from_two_pos(to(d.area[0], d.area[1]), to(d.area[2], d.area[3]))));
@@ -328,6 +414,10 @@ impl State {
         }
 
         let hot = pointer.and_then(|m| pins.iter().rev().find(|(_, c)| c.distance(m) < radius + 2.0)).map(|p| p.0);
+        let disc = pointer.filter(|_| hot.is_none()).and_then(|m| discs.iter().rposition(|(_, c)| c.distance(m) < size + 2.0));
+        for (i, (n, c)) in discs.iter().enumerate() {
+            maze::disc(&p, *c, n + 1, size * jump(i), disc == Some(i));
+        }
         let floor_of = pointer.and_then(|m| pins.iter().rposition(|(_, c)| c.distance(m) < radius + 2.0)).and_then(|i| level[i].1);
         let mut faint = p.clone();
         faint.multiply_opacity(0.4);
@@ -335,6 +425,10 @@ impl State {
             let p = if level[i].0 { &p } else { &faint };
             let near = flip(&ctx, r.id.with(("marca", n)), hot.or(self.hover) == Some(*n), 0.12);
             badge(p, *c, n + 1, now.stops[*n].ready, (radius + 4.0 * near) * jump(i));
+        }
+        if let Some((f, _, c)) = me {
+            let to_edge = f.ahead.map(|(x, z)| (to(f.x + x, f.z + z) - c).normalized());
+            person(if same(f.x, f.z, Some(f.y)) { &p } else { &faint }, c, to_edge);
         }
         if let Some(n) = hot {
             let s = &now.stops[n];
@@ -356,6 +450,16 @@ impl State {
                     ui.label(RichText::new("Te falta algo de lo que hay que llevar").color(AMBER));
                 }
             });
+        } else if let Some(i) = disc {
+            if let (Some(c), Some((step, spot))) = (chamber, spots.get(i)) {
+                r.on_hover_ui_at_pointer(|ui| maze::tip(ui, cx, c, *step, spot));
+            } else {
+                ui.set_cursor_icon(CursorIcon::PointingHand);
+                if r.clicked() {
+                    self.chamber = Some(i);
+                }
+                r.on_hover_text_at_pointer(format!("Cámara {}: {}", i + 1, CHAMBERS[i].name));
+            }
         } else if let Some(m) = pointer {
             // Dos salidas pueden compartir sitio: se cuentan todas.
             let mut under: Vec<&(Pos2, Tip)> = tips.iter().filter(|(c, _)| c.distance(m) < 12.0).collect();
@@ -478,6 +582,10 @@ impl State {
         ScrollArea::vertical().id_salt(("fichas", &map.name)).auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             hand_in(ui, cx);
+            if map.name == labyrinth::MAP {
+                maze::guide(ui, cx, &mut self.chamber);
+            }
+            advice(ui, cx, &map.name);
             if now.stops.is_empty() {
                 ui.label(RichText::new(format!("No te queda nada por hacer en {}.", map.name)).size(16.5));
                 ui.add_space(8.0);
@@ -505,9 +613,69 @@ impl State {
     }
 }
 
-/// Los mapas, con cuántas misiones tienes en cada uno.
+/// A menos de estos metros de donde se aparece, se está en esa cámara de The Labyrinth.
+const NEAR: f32 = 15.0;
+/// Segundos que se recuerda dónde estaba el jugador.
+const STALE: u64 = 3600;
+
+/// Segundos desde esa hora.
+fn age(when: u64) -> u64 {
+    now().saturating_sub(when)
+}
+
+/// El jugador, con una punta hacia donde mira.
+fn person(p: &Painter, c: Pos2, ahead: Option<Vec2>) {
+    if let Some(d) = ahead {
+        let side = d.rot90() * 6.5;
+        let tip = vec![c + d * 17.0, c + d * 4.0 + side, c + d * 4.0 - side];
+        p.add(Shape::convex_polygon(tip.clone(), DEEP, Stroke::new(4.0, DEEP)));
+        p.add(Shape::convex_polygon(tip, GREEN, Stroke::NONE));
+    }
+    p.circle(c, 8.0, GREEN, Stroke::new(2.0, DEEP));
+    p.circle_filled(c, 2.6, DEEP);
+}
+
+/// Qué se saca de ir a este mapa con lo que ya se tiene.
+fn advice(ui: &mut Ui, cx: &Ctx, map: &str) {
+    let Some(o) = cx.look.get(map).filter(|o| o.all > 0) else { return };
+    let names = |list: &[usize]| {
+        let all: Vec<&str> = list.iter().map(|i| cx.cat.tasks[*i].name.en.as_str()).collect();
+        let text = match all.as_slice() {
+            [one] => (*one).to_owned(),
+            [a, b] => format!("{a} y {b}"),
+            [a, b, rest @ ..] => format!("{a}, {b} y {} más", rest.len()),
+            [] => String::new(),
+        };
+        (text, all.join("\n"))
+    };
+    let first = match (o.ready, o.all) {
+        (a, 1) => if a == 1 { "Llevas todo para la misión de aquí.".to_owned() } else { "Te falta algo para la misión de aquí.".to_owned() },
+        (a, b) if a == b => format!("Llevas todo para las {b} misiones de aquí."),
+        (0, _) => "Te falta algo para todas las misiones de aquí.".to_owned(),
+        (a, b) => format!("Llevas todo para {a} de las {b} misiones de aquí."),
+    };
+    ui.add(Label::new(muted(first)).wrap());
+    for (what, list) in [("Puedes terminar", &o.ends), ("Eso abre", &o.opens)] {
+        if !list.is_empty() {
+            let (text, all) = names(list);
+            let r = ui.add(Label::new(RichText::new(format!("{what} {text}."))).wrap());
+            if list.len() > 2 {
+                r.on_hover_text(all);
+            }
+        }
+    }
+    ui.add_space(8.0);
+}
+
+/// Los mapas, con cuántas misiones tienes en cada uno. El primero es el que más conviene.
 fn maps(ui: &mut Ui, cx: &mut Ctx, all: &[(&MapInfo, Raid)], at: usize) {
     ui.spacing_mut().item_spacing.y = 1.0;
+    let best = all.first().is_some_and(|(m, _)| cx.look.get(&m.name).is_some_and(|o| o.score() > 0));
+    if best {
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+        ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, "Te conviene", medium(13.5), GREEN);
+        r.on_hover_text("El mapa en el que más avanzas con lo que ya tienes: misiones para las que llevas todo, las que puedes terminar y las que se abren después");
+    }
     // El fondo del mapa elegido se desliza por la lista.
     let (pill, top) = (ui.painter().add(Shape::Noop), ui.cursor().top());
     for (i, (m, r)) in all.iter().enumerate() {
@@ -529,6 +697,12 @@ fn maps(ui: &mut Ui, cx: &mut Ctx, all: &[(&MapInfo, Raid)], at: usize) {
         }
         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             cx.out.push(Action::Map(m.name.clone()));
+        }
+        if best && i == 0 {
+            ui.add_space(5.0);
+            let y = ui.cursor().top();
+            ui.painter().hline(Rangef::new(rect.left() + 10.0, rect.right() - 10.0), y, Stroke::new(1.0, LINE));
+            ui.add_space(6.0);
         }
     }
 }

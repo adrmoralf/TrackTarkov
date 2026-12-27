@@ -1,6 +1,6 @@
 //! Registros que el juego deja en su carpeta `Logs`: misiones empezadas, terminadas o
-//! fallidas, y el mapa al que se entra. Solo se leen; el juego no se toca.
-use crate::model::days_from_civil;
+//! fallidas, y la raid en la que se está. Solo se leen; el juego no se toca.
+use crate::model::{days_from_civil, now};
 use eframe::egui;
 use serde_json::Value;
 use std::{
@@ -33,10 +33,23 @@ pub struct Event {
 
 pub enum Msg {
     Quests(Vec<Event>),
-    /// Nombre interno del mapa que se está cargando.
-    Map(String),
+    Raid(Raid),
     /// No se encuentra la carpeta del juego.
     Missing,
+}
+
+/// La última raid a la que se ha entrado.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Raid {
+    /// Nombre interno del mapa.
+    pub map: String,
+    id: String,
+    /// Con el Scav se entra con la raid empezada.
+    pub scav: bool,
+    /// Cuándo se ha empezado a cargar y a jugar, en segundos desde 1970.
+    entered: i64,
+    pub start: Option<i64>,
+    pub over: bool,
 }
 
 /// Escucha en segundo plano; se para al soltarlo.
@@ -73,12 +86,12 @@ pub fn listen(ctx: egui::Context, folder: String, since: i64) -> Ear {
         };
         let mut reader = Reader::new(root, since);
         loop {
-            let (events, map) = reader.read();
+            let (events, raid) = reader.read();
             if !events.is_empty() {
                 send(Msg::Quests(events));
             }
-            if let Some(m) = map {
-                send(Msg::Map(m));
+            if let Some(r) = raid {
+                send(Msg::Raid(r));
             }
             if !go_on(EVERY) {
                 return;
@@ -100,19 +113,23 @@ pub fn find(folder: &str) -> Option<PathBuf> {
 }
 
 /// Dónde dice Windows que está instalado el juego.
-#[cfg(windows)]
 fn installed() -> Option<PathBuf> {
+    registry(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\EscapeFromTarkov", "InstallLocation").map(PathBuf::from)
+}
+
+/// Un texto del registro de Windows.
+#[cfg(windows)]
+pub fn registry(key: &str, value: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
-    const KEY: &str = r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\EscapeFromTarkov";
     let reg = PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\reg.exe");
-    let out = std::process::Command::new(reg).args(["query", KEY, "/v", "InstallLocation"]).creation_flags(NO_WINDOW).output().ok()?;
+    let out = std::process::Command::new(reg).args(["query", key, "/v", value]).creation_flags(NO_WINDOW).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let (_, path) = text.lines().find_map(|l| l.split_once("REG_SZ"))?;
-    Some(PathBuf::from(path.trim()))
+    let (_, path) = text.lines().find_map(|l| l.split_once("REG_SZ").or_else(|| l.split_once("REG_EXPAND_SZ")))?;
+    Some(path.trim().to_owned())
 }
 #[cfg(not(windows))]
-fn installed() -> Option<PathBuf> {
+pub fn registry(_: &str, _: &str) -> Option<String> {
     None
 }
 
@@ -151,30 +168,43 @@ struct Session {
     modes: Vec<(String, bool)>,
 }
 
+/// Lo que cuentan los registros sobre las raids.
+enum Mark {
+    /// El personaje principal que se ha elegido.
+    Me(String),
+    Menu,
+    Enter { who: String, map: String, id: String },
+    Start,
+    Left,
+}
+
 struct Reader {
     root: PathBuf,
     since: i64,
     sessions: BTreeMap<String, Session>,
     first: bool,
+    me: String,
+    raid: Option<Raid>,
 }
 
 impl Reader {
     fn new(root: PathBuf, since: i64) -> Self {
-        Self { root, since, sessions: BTreeMap::new(), first: true }
+        Self { root, since, sessions: BTreeMap::new(), first: true, me: String::new(), raid: None }
     }
 
-    /// Lo nuevo desde la última vez. El mapa solo cuenta si se está entrando ahora.
-    fn read(&mut self) -> (Vec<Event>, Option<String>) {
+    /// Lo nuevo desde la última vez, y la raid si algo ha cambiado en ella.
+    fn read(&mut self) -> (Vec<Event>, Option<Raid>) {
         let first_day = self.since.div_euclid(86_400) - 1;
         let mut names: Vec<String> = fs::read_dir(&self.root).into_iter().flatten().flatten()
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|n| day(n).is_some_and(|d| d >= first_day)).collect();
-        names.sort();
+        // La hora no lleva cero delante: como texto, las 20 irían antes que las 3.
+        names.sort_by_cached_key(|n| numbers(n));
         if !self.first {
             // Las sesiones cerradas ya no cambian.
             names.drain(..names.len().saturating_sub(2));
         }
-        let (mut events, mut map) = (Vec::new(), None);
+        let (mut events, before) = (Vec::new(), self.raid.clone());
         for name in names {
             let mut files: Vec<PathBuf> = fs::read_dir(self.root.join(&name)).into_iter().flatten().flatten().map(|e| e.path()).collect();
             files.sort();
@@ -182,14 +212,37 @@ impl Reader {
                 files.iter().filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(what) && n.ends_with(".log"))).cloned().collect()
             };
             let s = self.sessions.entry(name).or_default();
+            // Hora local menos la de 1970: hace falta para lo que ya estaba escrito.
+            let mut ahead = None;
+            let mut marks: Vec<(String, Mark)> = Vec::new();
             for path in of(" application_") {
-                for line in s.files.entry(path.clone()).or_default().lines(&path) {
+                let lines = s.files.entry(path.clone()).or_default().lines(&path);
+                ahead = lines.iter().rev().find_map(|l| seconds(&stamp(l))).and_then(|t| offset(t, &path)).or(ahead);
+                for line in lines {
                     if let Some((_, mode)) = line.split_once("Session mode: ") {
                         s.modes.push((stamp(&line), mode.trim() == "PvpSeason"));
-                    } else if line.contains("TRACE-NetworkGameCreate") && let Some((_, to)) = line.split_once("Location: ") {
-                        map = to.split([',', '\'']).next().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+                        marks.push((stamp(&line), Mark::Menu));
+                    } else if line.contains("TRACE-NetworkGameCreate") || line.contains("TRACE-NetworkGameReconnect") {
+                        if let Some(map) = field(&line, "Location: ") {
+                            let of = |name| field(&line, name).unwrap_or_default();
+                            marks.push((stamp(&line), Mark::Enter { map, who: of("Profileid: "), id: of("shortId: ") }));
+                        }
+                    } else if line.contains("|GameStarted:") {
+                        marks.push((stamp(&line), Mark::Start));
+                    } else if let Some(who) = field(&line, " ProfileId:") {
+                        marks.push((stamp(&line), Mark::Me(who)));
                     }
                 }
+            }
+            for path in of(" network-connection_") {
+                let lines = s.files.entry(path.clone()).or_default().lines(&path);
+                marks.extend(lines.iter().filter(|l| l.contains("Enter to the 'Disconnected' state")).map(|l| (stamp(l), Mark::Left)));
+            }
+            marks.sort_by(|a, b| a.0.cmp(&b.0));
+            for (at, m) in marks {
+                // Lo que se lee según se escribe acaba de pasar.
+                let when = if self.first { seconds(&at).zip(ahead).map(|(t, a)| t - a) } else { Some(now() as i64) };
+                self.raid = follow(self.raid.take(), &mut self.me, m, when);
             }
             for path in of(" push-notifications_") {
                 let tail = s.files.entry(path.clone()).or_default();
@@ -208,10 +261,60 @@ impl Reader {
             }
         }
         if std::mem::take(&mut self.first) {
-            map = None;
+            // Al abrir el programa solo interesa la raid en la que se sigue.
+            let old = |r: &Raid| r.over || !(0..LONGEST).contains(&(now() as i64 - r.start.unwrap_or(r.entered)));
+            self.raid = self.raid.take().filter(|r| !old(r));
         }
-        (events, map)
+        let raid = self.raid.clone().filter(|_| self.raid != before);
+        (events, raid)
     }
+}
+
+/// Ninguna raid dura más.
+const LONGEST: i64 = 3600;
+
+/// La raid después de lo que cuenta `m`. `when`: a qué hora ha sido, si se sabe.
+fn follow(raid: Option<Raid>, me: &mut String, m: Mark, when: Option<i64>) -> Option<Raid> {
+    match (m, raid) {
+        (Mark::Me(who), raid) => {
+            *me = who;
+            raid
+        }
+        // Se vuelve a entrar en la misma después de un corte.
+        (Mark::Enter { id, .. }, Some(r)) if !id.is_empty() && r.id == id => Some(Raid { over: false, ..r }),
+        (Mark::Enter { who, map, id }, _) => {
+            let scav = !me.is_empty() && !who.is_empty() && *me != who;
+            when.map(|entered| Raid { map, id, scav, entered, start: None, over: false })
+        }
+        (Mark::Start, Some(r)) => Some(Raid { start: r.start.or(when), ..r }),
+        (Mark::Menu | Mark::Left, Some(r)) => Some(Raid { over: true, ..r }),
+        (_, None) => None,
+    }
+}
+
+/// Un dato de una línea: "Location: bigmap, Sid…" da "bigmap".
+fn field(line: &str, name: &str) -> Option<String> {
+    let (_, rest) = line.split_once(name)?;
+    rest.trim_start().split([',', '\'', ' ']).next().filter(|v| !v.is_empty()).map(str::to_owned)
+}
+
+/// Segundos de una hora local "2026-12-27 20:51:21.957", contados como si fuera la de 1970.
+fn seconds(stamp: &str) -> Option<i64> {
+    let n = numbers(stamp);
+    let &[y, mo, d, h, mi, s, ..] = n.as_slice() else { return None };
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s)
+}
+
+/// Lo que adelanta la hora local a la de 1970, según la última línea de un archivo y cuándo se
+/// escribió. Siempre son cuartos de hora.
+fn offset(last: i64, path: &Path) -> Option<i64> {
+    let written = fs::metadata(path).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let ahead = (last - written + 450).div_euclid(900) * 900;
+    ((last - written - ahead).abs() < 120 && ahead.abs() <= 14 * 3600).then_some(ahead)
+}
+
+fn numbers(s: &str) -> Vec<i64> {
+    s.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect()
 }
 
 /// "2026-12-27 20:51:21.957|1.4.0…": la hora, que se puede comparar como texto.
@@ -276,7 +379,8 @@ pub mod tests {
         let (app, push) = (dir.join("x application_000.log"), dir.join("x push-notifications_000.log"));
         let mode = |at: &str, m: &str| format!("{at}|1.4|Info|application|Session mode: {m}\r\n");
         let raid = |to: &str| format!("2026-12-27 21:00:00.000|1.4|Debug|application|TRACE-NetworkGameCreate profileStatus: 'Status: Busy, Location: {to}, Sid: 1'\r\n");
-        append(&app, &(mode("2026-12-27 20:00:00.000", "PvpSeason") + &mode("2026-12-27 20:30:00.000", "Regular") + &raid("Woods")));
+        let map = |r: Option<Raid>| r.map(|r| r.map);
+        append(&app, &(mode("2026-12-27 20:00:00.000", "PvpSeason") + &mode("2026-12-27 20:30:00.000", "Regular") + &raid("Woods") + &mode("2026-12-27 21:01:00.000", "Regular")));
         append(&push, &message("2026-12-27 20:10:00.000", 12, "a successMessageText", "p", 100, &[("gun", 1), ("ammo", 80), ("ammo", 40)]));
         append(&push, &message("2026-12-27 20:11:00.000", 12, "diaria successMessageText p 0", "p", 101, &[]));
         append(&push, &message("2026-12-27 20:12:00.000", 10, "vieja description", "p", 5, &[]));
@@ -285,21 +389,75 @@ pub mod tests {
         append(&root.join("log_1969.12.01_20-00-00_1.4").join("x push-notifications_000.log"), &message("1969-12-01 20:10:00.000", 12, "b successMessageText", "p", 200, &[]));
 
         let mut r = Reader::new(root.clone(), 50);
-        let (events, map) = r.read();
+        let (events, now) = r.read();
         assert_eq!(events, [Event { kind: Kind::Finished, task: "a".into(), trader: "p".into(), when: 100, gift: vec![("ammo".into(), 120), ("gun".into(), 1)] }]);
-        assert_eq!(map, None, "una raid que ya había pasado no abre el mapa");
+        assert_eq!(now, None, "una raid que ya había pasado no abre el mapa");
         assert_eq!(r.read(), (vec![], None));
 
         // El juego puede dejar un mensaje a medio escribir.
-        append(&app, &(mode("2026-12-27 21:00:00.000", "PvpSeason") + &raid("bigmap")));
+        append(&app, &(mode("2026-12-27 20:59:00.000", "PvpSeason") + &raid("bigmap")));
         let text = message("2026-12-27 21:10:00.000", 11, "c failMessageText", "p", 103, &[]);
         let (a, b) = text.split_at(text.len() / 2);
         append(&push, a);
-        assert_eq!(r.read(), (vec![], Some("bigmap".into())));
+        let (events, now) = r.read();
+        assert_eq!((events, map(now)), (vec![], Some("bigmap".into())));
         append(&push, b);
-        let (events, map) = r.read();
-        assert_eq!((events.len(), events[0].kind, events[0].task.as_str(), map), (1, Kind::Failed, "c", None));
+        let (events, now) = r.read();
+        assert_eq!((events.len(), events[0].kind, events[0].task.as_str(), now), (1, Kind::Failed, "c", None));
         assert_eq!(find(root.to_str().unwrap()), None);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_raid_is_followed_until_it_ends() {
+        let root = std::env::temp_dir().join(format!("tracktarkov-raids-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // La sesión de las 20 es posterior a las de la madrugada.
+        for old in ["3-00-00", "4-00-00"] {
+            append(&root.join(format!("log_2026.12.27_{old}_1.4")).join("x application_000.log"), "2026-12-27 03:00:00.000|1.4|Info|application|Session mode: PvpSeason\r\n");
+        }
+        let dir = root.join("log_2026.12.27_20-00-00_1.4");
+        let (app, net) = (dir.join("x application_000.log"), dir.join("x network-connection_000.log"));
+        let say = |at: &str, what: &str| append(&app, &format!("2026-12-27 {at}|1.4|Info|application|{what}\r\n"));
+        let enter = |at: &str, who: &str, id: &str, how: &str| say(at, &format!("TRACE-NetworkGame{how} profileStatus: 'Profileid: {who}, Status: Busy, RaidMode: Online, Location: bigmap, Sid: x, GameMode: deathmatch, shortId: {id}'"));
+        let leave = |at: &str| append(&net, &format!("2026-12-27 {at}|1.4|Info|network-connection|Enter to the 'Disconnected' state (address: x, reason: 0)\r\n"));
+        say("20:00:00.000", "Session mode: PvpSeason");
+        say("20:00:01.000", "SelectProfile ProfileId:aaa AccountId:1");
+        let mut r = Reader::new(root.clone(), 50);
+        assert_eq!(r.read().1, None);
+
+        enter("20:10:00.000", "aaa", "R1", "Create");
+        let raid = r.read().1.unwrap();
+        assert!(!raid.scav && raid.start.is_none() && !raid.over);
+        say("20:11:00.000", "GameStarted:1(1) real:1(1) diff:0");
+        let started = r.read().1.unwrap();
+        assert!((now() as i64 - started.start.unwrap()).abs() < 5);
+        // Un corte y vuelta a la misma raid: el reloj no empieza de nuevo.
+        leave("20:15:00.000");
+        assert!(r.read().1.unwrap().over);
+        enter("20:16:00.000", "aaa", "R1", "Reconnect");
+        say("20:16:30.000", "GameStarted:1(1) real:1(1) diff:0");
+        assert_eq!(r.read().1, Some(started));
+        // Todo a la vez: cuenta el orden en que pasó, no el archivo en que está.
+        leave("20:30:00.000");
+        enter("20:40:00.000", "aab", "R2", "Create");
+        let raid = r.read().1.unwrap();
+        assert!(raid.scav && !raid.over && raid.start.is_none());
+        say("20:50:00.000", "Session mode: PvpSeason");
+        assert!(r.read().1.unwrap().over);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn local_time_is_worked_out_from_the_file() {
+        let path = std::env::temp_dir().join(format!("tracktarkov-hora-{}.log", std::process::id()));
+        fs::write(&path, "x").unwrap();
+        let t = now() as i64;
+        assert_eq!(offset(t + 3600, &path), Some(3600));
+        assert_eq!(offset(t - 5 * 3600 - 1800, &path), Some(-19_800));
+        assert_eq!(offset(t + 400, &path), None);
+        assert_eq!(offset(t + 40 * 3600, &path), None);
+        assert_eq!(seconds("1970-01-02 01:00:05.120"), Some(90_005));
+        fs::remove_file(&path).unwrap();
     }
 }

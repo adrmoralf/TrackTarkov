@@ -1,9 +1,12 @@
-//! Objetos y llaves que faltan para misiones y hideout, solo con su icono y la cantidad.
+//! Objetos y llaves que faltan para misiones y hideout, solo con su icono y la cantidad; y los
+//! que hay que guardar para más adelante.
 use super::{Action, Ctx, hideout::duration, quests::thousands, theme::*};
 use crate::{market::{self, Offer, Way}, model::*, progress::*};
 use eframe::egui::*;
 
 pub struct State {
+    /// Se ven los que no hay que vender.
+    keep: bool,
     search: String,
     filter: NeedFilter,
     show_ready: bool,
@@ -16,6 +19,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            keep: false,
             search: String::new(),
             filter: NeedFilter { give: true, plant: true, keys: true, hideout: true, only_now: false },
             show_ready: false, only_fir: false, money: false, open: None,
@@ -30,8 +34,15 @@ impl State {
     pub fn show(&mut self, ui: &mut Ui, cx: &mut Ctx) {
         CentralPanel::default().frame(panel(BG, 0).inner_margin(Margin { left: 20, right: 12, top: 16, bottom: 0 })).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(TextEdit::singleline(&mut self.search).hint_text("Buscar objeto").desired_width(240.0));
+                ui.selectable_value(&mut self.keep, false, "Me faltan");
+                ui.selectable_value(&mut self.keep, true, "No vender").on_hover_text("Lo que te van a pedir las misiones, de lo más próximo a lo más lejano");
                 ui.add_space(6.0);
+                ui.add(TextEdit::singleline(&mut self.search).id_salt("buscar").hint_text("Buscar objeto").desired_width(240.0));
+                ui.add_space(6.0);
+                if self.keep {
+                    toggle(ui, &mut self.only_fir, "Solo encontrados en raid");
+                    return;
+                }
                 for (on, what, name) in [
                     (&mut self.filter.give, Mark::Quest, "Entregar"), (&mut self.filter.plant, Mark::Plant, "Colocar"),
                     (&mut self.filter.keys, Mark::Key, "Llaves"), (&mut self.filter.hideout, Mark::Hideout, "Hideout"),
@@ -54,6 +65,10 @@ impl State {
             });
             ui.add_space(4.0);
             let needle = fold(self.search.trim());
+            if self.keep {
+                self.later(ui, cx, &needle);
+                return;
+            }
             let mut list: Vec<(Need, bool)> = needs(cx.cat, cx.p, cx.d, self.filter).into_iter().filter(|n| {
                 (self.money || !n.items.iter().any(|i| is_money(i)))
                     && (!self.only_fir || n.fir > 0)
@@ -89,10 +104,8 @@ impl State {
             }
             ui.add_space(4.0);
             ui.spacing_mut().item_spacing = Vec2::splat(GAP);
-            let per = ((ui.available_width() - 14.0 + GAP) / (TILE + GAP)).floor().max(1.0) as usize;
-            // El hueco sobrante se reparte entre los iconos.
-            let gap = (ui.available_width() - 14.0 - TILE * per as f32) / (per as f32 - 1.0).max(1.0);
-            ui.spacing_mut().item_spacing.x = gap.clamp(GAP, 2.0 * GAP);
+            let (per, gap) = fill(ui);
+            ui.spacing_mut().item_spacing.x = gap;
             let mut open = None;
             ScrollArea::vertical().id_salt("objetos").auto_shrink(false).show_rows(ui, TILE, list.len().div_ceil(per), |ui, range| {
                 for line in list.chunks(per).skip(range.start).take(range.len()) {
@@ -108,6 +121,99 @@ impl State {
             self.open = open;
         });
     }
+}
+
+/// Hasta qué distancia llega cada grupo y cómo se llama.
+const GROUPS: [(u32, &str, &str); 4] = [
+    (0, "Ahora", "Los piden misiones que ya puedes hacer"),
+    (2, "Muy pronto", "A 1 o 2 misiones o niveles"),
+    (8, "Más adelante", "A entre 3 y 8 misiones o niveles, o a un nivel de lealtad"),
+    (u32::MAX, "Para el final", "Más lejos todavía"),
+];
+
+impl State {
+    /// Lo que piden las misiones, por lo cerca que están.
+    fn later(&mut self, ui: &mut Ui, cx: &mut Ctx, needle: &str) {
+        let waits = waits(cx.cat, cx.p, cx.d);
+        let far = |n: &Need| n.sources.iter().filter_map(|s| match s.from {
+            Source::Task(i) if cx.d.status[i] == Status::Available => Some(0),
+            Source::Task(i) => Some(waits[i].rank(cx.p.level)),
+            Source::Station(..) => None,
+        }).min().unwrap_or(u32::MAX);
+        let mut list: Vec<(u32, Need)> = needs(cx.cat, cx.p, cx.d, NeedFilter { give: true, plant: true, keys: false, hideout: false, only_now: false }).into_iter()
+            .filter(|n| !n.items.iter().any(|i| is_money(i)) && (!self.only_fir || n.fir > 0))
+            .filter(|n| needle.is_empty() || n.items.iter().filter_map(|i| cx.cat.items.get(i)).any(|i| i.name.matches(needle)))
+            .map(|n| (far(&n), n)).collect();
+        list.sort_by_cached_key(|(far, n)| (*far, n.fir == 0, fold(&label(cx.cat, n))));
+        ui.horizontal(|ui| {
+            ui.label(muted("El número es lo que te falta; atenuados, los que ya has reunido: tampoco los vendas."));
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            tick(ui.painter(), rect.center(), 0.9, ICE);
+            ui.label(muted("Encontrado en raid. El hideout no cuenta aquí."));
+        });
+        if list.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| ui.label("Ninguna misión pide nada con estos filtros."));
+            return;
+        }
+        ScrollArea::vertical().id_salt("no vender").auto_shrink(false).show(ui, |ui| {
+            let (per, gap) = fill(ui);
+            let mut from = 0;
+            for (top, name, about) in GROUPS {
+                let n = list[from..].iter().take_while(|(far, _)| *far <= top).count();
+                let group = &list[from..from + n];
+                from += n;
+                if group.is_empty() {
+                    continue;
+                }
+                ui.spacing_mut().item_spacing = vec2(8.0, GAP);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(head(name, 19.0));
+                    ui.label(muted(format!("{about}. {n} objeto{}", if n == 1 { "" } else { "s" })));
+                });
+                ui.spacing_mut().item_spacing.x = gap;
+                for line in group.chunks(per) {
+                    // Las filas que no se ven solo ocupan su sitio.
+                    let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), TILE));
+                    if !ui.is_rect_visible(row) {
+                        ui.allocate_exact_size(row.size(), Sense::hover());
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        for (_, n) in line {
+                            tile(ui, cx, n, "no vender");
+                        }
+                    });
+                }
+            }
+            ui.add_space(14.0);
+        });
+    }
+}
+
+/// Cuántos iconos caben en una fila y con cuánto hueco: el que sobra se reparte.
+fn fill(ui: &Ui) -> (usize, f32) {
+    let w = ui.available_width() - 14.0;
+    let per = ((w + GAP) / (TILE + GAP)).floor().max(1.0);
+    (per as usize, ((w - TILE * per) / (per - 1.0).max(1.0)).clamp(GAP, 2.0 * GAP))
+}
+
+/// "tras 2 misiones, nivel 20", para una misión que aún no se puede empezar.
+fn when(cat: &Catalog, w: Wait, level: u32) -> String {
+    let mut out = Vec::new();
+    match w.tasks {
+        0 => {}
+        1 => out.push("tras 1 misión".to_owned()),
+        n => out.push(format!("tras {n} misiones")),
+    }
+    if w.level > level {
+        out.push(format!("nivel {}", w.level));
+    }
+    if let Some((t, n, _)) = w.loyalty {
+        out.push(format!("{} NL{n}", cat.traders[t].name));
+    }
+    if out.is_empty() { "aún bloqueada".to_owned() } else { out.join(", ") }
 }
 
 fn missing_costs(cx: &Ctx) -> usize {
@@ -339,6 +445,7 @@ fn details(ui: &mut Ui, cx: &mut Ctx, n: &Need, name: &str) {
     }
     if !n.sources.is_empty() {
         ui.add_space(2.0);
+        let waits = waits(cx.cat, cx.p, cx.d);
         // Sin el mínimo, se queda con la altura del primer fotograma y sobra una barra.
         ScrollArea::vertical().max_height(340.0).min_scrolled_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 22.0;
@@ -364,7 +471,10 @@ fn details(ui: &mut Ui, cx: &mut Ctx, n: &Need, name: &str) {
                     match s.how {
                         Use::Key => { ui.label(muted("abre la zona")); }
                         Use::Plant => { ui.label(muted("para colocar")); }
-                        Use::Give | Use::Build => {}
+                        Use::Give => if let Source::Task(i) = s.from && matches!(cx.d.status[i], Status::Locked(_)) {
+                            ui.add(Label::new(muted(when(cx.cat, waits[i], cx.p.level))).truncate());
+                        },
+                        Use::Build => {}
                     }
                 });
             }
@@ -400,6 +510,15 @@ fn counter(ui: &mut Ui, name: &str, have: &mut u32, need: u32) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_for_a_quest_is_told() {
+        let cat = Catalog { traders: vec![Trader { id: "s".into(), name: "Skier".into(), image: String::new(), max_level: 4, opened_by: None, story: None }], ..Default::default() };
+        let of = |tasks, level, loyalty| super::when(&cat, Wait { tasks, level, loyalty, other: false }, 10);
+        assert_eq!([of(1, 0, None), of(3, 20, Some((0, 3, 1))), of(0, 12, None), of(0, 10, None)], ["tras 1 misión", "tras 3 misiones, nivel 20, Skier NL3", "nivel 12", "aún bloqueada"]);
+    }
+
     #[test]
     fn big_amounts_fit_in_an_icon() {
         let s = [7, 1_500, 25_900, 1_500_000, 2_000_000].map(super::short);

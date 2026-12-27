@@ -19,6 +19,10 @@ pub struct Auto {
     names: BTreeMap<String, String>,
     /// Terminadas que no se sabe cuáles son.
     pub unknown: BTreeMap<String, Unknown>,
+    /// Señalar en el plano dónde se ha hecho la última captura de pantalla.
+    pub shots: bool,
+    /// Carpeta de las capturas; vacía, se busca sola.
+    pub shots_folder: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
@@ -31,7 +35,7 @@ pub struct Unknown {
 impl Auto {
     /// Para un progreso que empieza de cero.
     pub fn fresh(&self, from: i64) -> Self {
-        Self { on: self.on, folder: self.folder.clone(), from, ..Default::default() }
+        Self { on: self.on, folder: self.folder.clone(), from, shots: self.shots, shots_folder: self.shots_folder.clone(), ..Default::default() }
     }
 
     /// Al apagarlo, lo que estaba en curso deja de saberse.
