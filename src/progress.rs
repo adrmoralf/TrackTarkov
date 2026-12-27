@@ -38,6 +38,12 @@ pub struct Progress {
     pub lang: Lang,
     /// Mapa elegido en la pantalla de la próxima raid.
     pub raid_map: String,
+    pub map_layers: MapLayers,
+    /// Sin animaciones.
+    pub still: bool,
+    /// Lo que haya apuntado otra versión y esta no conozca: se conserva al guardar.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Progress {
@@ -47,13 +53,47 @@ impl Default for Progress {
             loyalty: BTreeMap::new(), confirmed: BTreeSet::new(), done: BTreeSet::new(), failed: BTreeSet::new(),
             objectives: BTreeMap::new(), stock: BTreeMap::new(), used: BTreeMap::new(),
             stations: BTreeMap::new(), refs_builders: false, advanced_hideout: false,
-            ref_costs: BTreeMap::new(), lang: Lang::Es, raid_map: String::new(),
+            ref_costs: BTreeMap::new(), lang: Lang::Es, raid_map: String::new(), map_layers: MapLayers::default(), still: false, extra: Default::default(),
         }
     }
 }
 
 fn path() -> PathBuf {
     store::dir().join("progreso.json")
+}
+
+/// Lee el progreso. Si un dato suelto no se entiende, se salva el resto; devuelve cuáles fallan.
+fn read(bytes: &[u8]) -> Option<(Progress, Vec<String>)> {
+    use serde_json::{Map, Value};
+    if let Ok(p) = serde_json::from_slice(bytes) {
+        return Some((p, Vec::new()));
+    }
+    let Ok(Value::Object(all)) = serde_json::from_slice(bytes) else { return None };
+    let (mut good, mut lost) = (Map::new(), Vec::new());
+    for (k, v) in all {
+        let one = Map::from_iter([(k.clone(), v.clone())]);
+        if serde_json::from_value::<Progress>(Value::Object(one)).is_ok() { good.insert(k, v); } else { lost.push(k) }
+    }
+    Some((serde_json::from_value(Value::Object(good)).ok()?, lost))
+}
+
+const COPIES: usize = 20;
+
+/// Guarda una copia al abrir el programa si algo ha cambiado desde la última.
+fn back_up(dir: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut old: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(d) => d.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect(),
+        Err(_) => Vec::new(),
+    };
+    old.sort();
+    if old.last().and_then(|p| std::fs::read(p).ok()).is_some_and(|last| last == bytes) {
+        return Ok(());
+    }
+    store::write(&dir.join(format!("progreso-{}.json", now())), bytes)?;
+    for p in old.iter().take((old.len() + 1).saturating_sub(COPIES)) {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(())
 }
 
 impl Progress {
@@ -63,8 +103,17 @@ impl Progress {
         if !p.exists() {
             return (Self::default(), None);
         }
-        if let Some(v) = store::load(&p) {
-            return (v, None);
+        let bytes = std::fs::read(&p).unwrap_or_default();
+        if let Some((v, lost)) = read(&bytes) {
+            let copied = back_up(&store::dir().join("copias"), &bytes);
+            let note = match copied {
+                Err(e) => Some(format!("No se pudo guardar una copia de tu progreso: {e}")),
+                Ok(()) if !lost.is_empty() => Some(format!(
+                    "No he podido leer una parte de tu progreso ({}). El resto está bien, y el archivo original está en la carpeta «copias».", lost.join(", ")
+                )),
+                Ok(()) => None,
+            };
+            return (v, note);
         }
         let bad = p.with_file_name(format!("progreso-ilegible-{}.json", now()));
         let note = match std::fs::rename(&p, &bad) {
@@ -120,6 +169,27 @@ impl Progress {
                     changed = true;
                 }
             }
+        }
+        let ids: HashSet<&str> = cat.tasks.iter().flat_map(|t| &t.objectives).map(|o| o.id.as_str()).collect();
+        let gone: BTreeSet<String> = self.objectives.keys().chain(self.used.keys()).chain(self.stock.keys())
+            .filter(|id| id.starts_with(wiki::ID_PREFIX) && !ids.contains(id.as_str())).cloned().collect();
+        for id in gone {
+            // "wiki:<título>#<objetivo>".
+            let Some((title, goal)) = id[wiki::ID_PREFIX.len()..].split_once('#') else { continue };
+            let goal = fold(goal);
+            let new = cat.tasks.iter().filter(|t| t.wiki_title == title).flat_map(|t| &t.objectives)
+                .find(|o| fold(&o.text.en) == goal && !self.objectives.contains_key(&o.id));
+            let Some(o) = new else { continue };
+            if let Some(n) = self.objectives.remove(&id) {
+                self.objectives.insert(o.id.clone(), n);
+            }
+            if let Some(u) = self.used.remove(&id) {
+                self.used.insert(o.id.clone(), u);
+            }
+            if let Some(s) = self.stock.remove(&id) {
+                self.stock.insert(stock_key(o).to_owned(), s);
+            }
+            changed = true;
         }
         changed
     }
@@ -269,6 +339,25 @@ pub enum Source {
     Station(usize, u8),
 }
 
+/// Qué se hace con el objeto.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Use {
+    /// Abre una puerta; se conserva.
+    Key,
+    /// Se deja en un sitio durante la raid.
+    Plant,
+    Give,
+    Build,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Purpose {
+    pub from: Source,
+    pub how: Use,
+    pub count: u32,
+    pub fir: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Need {
     pub key: String,
@@ -276,7 +365,7 @@ pub struct Need {
     pub items: Vec<String>,
     pub fir: u32,
     pub other: u32,
-    pub sources: Vec<(Source, u32, bool)>,
+    pub sources: Vec<Purpose>,
 }
 
 /// Condiciones que tiene que confirmar el jugador.
@@ -292,6 +381,34 @@ pub fn conditions(cat: &Catalog, t: &Task) -> Vec<String> {
 }
 
 impl Need {
+    pub fn is_for(&self, how: Use) -> bool {
+        self.sources.iter().any(|s| s.how == how)
+    }
+    /// Varias llaves que abren lo mismo: cada una se apunta por separado.
+    fn either_key(&self) -> bool {
+        self.items.len() > 1 && self.is_for(Use::Key)
+    }
+    /// Lo que se tiene apuntado para esto.
+    pub fn stock(&self, p: &Progress) -> Stock {
+        let get = |k: &String| p.stock.get(k).copied().unwrap_or_default();
+        if !self.either_key() {
+            return get(&self.key);
+        }
+        self.items.iter().map(get).fold(Stock::default(), |a, b| Stock { fir: a.fir + b.fir, other: a.other + b.other })
+    }
+    /// Dónde y qué guardar para que [`Need::stock`] pase a ser `next`.
+    pub fn store(&self, p: &Progress, next: Stock) -> (String, Stock) {
+        if !self.either_key() {
+            return (self.key.clone(), next);
+        }
+        let get = |k: &String| p.stock.get(k).copied().unwrap_or_default();
+        let count = |k: &String| get(k).fir + get(k).other;
+        // La que ya se tiene; si no hay ninguna, la primera.
+        let target = self.items.iter().rev().max_by_key(|k| count(k)).unwrap_or(&self.key);
+        let (all, own) = (self.stock(p), get(target));
+        let left = |next: u32, all: u32, own: u32| next.saturating_sub(all - own);
+        (target.clone(), Stock { fir: left(next.fir, all.fir, own.fir), other: left(next.other, all.other, own.other) })
+    }
     pub fn missing(&self, s: Stock) -> (u32, u32) {
         let spare = s.fir.saturating_sub(self.fir);
         (self.fir.saturating_sub(s.fir), self.other.saturating_sub(s.other.saturating_add(spare)))
@@ -428,7 +545,11 @@ fn resolve(
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct NeedFilter {
-    pub tasks: bool,
+    /// Objetos que se entregan en una misión.
+    pub give: bool,
+    /// Objetos que se dejan en un sitio durante la raid.
+    pub plant: bool,
+    pub keys: bool,
     pub hideout: bool,
     /// Solo misiones disponibles y el siguiente nivel de cada módulo.
     pub only_now: bool,
@@ -436,14 +557,15 @@ pub struct NeedFilter {
 
 pub fn needs(cat: &Catalog, p: &Progress, d: &Derived, f: NeedFilter) -> Vec<Need> {
     let mut map: BTreeMap<String, Need> = BTreeMap::new();
-    let mut add = |key: &str, items: &[String], n: u32, fir: bool, src: Source| {
+    let mut keys: BTreeMap<&[String], Vec<Purpose>> = BTreeMap::new();
+    let mut add = |key: &str, items: &[String], n: u32, fir: bool, from: Source, how: Use| {
         let e = map.entry(key.to_owned()).or_insert_with(|| Need {
             key: key.to_owned(), items: items.to_vec(), fir: 0, other: 0, sources: Vec::new(),
         });
         *(if fir { &mut e.fir } else { &mut e.other }) += n;
-        e.sources.push((src, n, fir));
+        e.sources.push(Purpose { from, how, count: n, fir });
     };
-    if f.tasks {
+    if f.give || f.plant || f.keys {
         for (i, t) in cat.tasks.iter().enumerate() {
             let open = match d.status[i] {
                 Status::Available => true,
@@ -455,8 +577,18 @@ pub fn needs(cat: &Catalog, p: &Progress, d: &Derived, f: NeedFilter) -> Vec<Nee
             }
             for o in t.objectives.iter().filter(|o| o.consumes()) {
                 let left = o.count - p.objective(o);
-                if left > 0 {
-                    add(stock_key(o), &o.items, left, o.fir, Source::Task(i));
+                let how = if o.kind == "giveItem" { Use::Give } else { Use::Plant };
+                if left > 0 && (if how == Use::Give { f.give } else { f.plant }) {
+                    add(stock_key(o), &o.items, left, o.fir, Source::Task(i), how);
+                }
+            }
+            for o in t.objectives.iter().filter(|o| f.keys && !o.optional && p.objective(o) < o.count) {
+                for group in &o.keys {
+                    let who = Purpose { from: Source::Task(i), how: Use::Key, count: 1, fir: false };
+                    let list = keys.entry(group).or_default();
+                    if !list.contains(&who) {
+                        list.push(who);
+                    }
                 }
             }
         }
@@ -466,10 +598,19 @@ pub fn needs(cat: &Catalog, p: &Progress, d: &Derived, f: NeedFilter) -> Vec<Nee
             let have = p.station(s);
             for l in s.levels.iter().filter(|l| l.level > have && (!f.only_now || l.level == have + 1)) {
                 for r in p.station_items(s, l) {
-                    add(&r.item, std::slice::from_ref(&r.item), r.count, r.fir, Source::Station(i, l.level));
+                    add(&r.item, std::slice::from_ref(&r.item), r.count, r.fir, Source::Station(i, l.level), Use::Build);
                 }
             }
         }
+    }
+    for (group, sources) in keys {
+        // Una llave vale para todas sus misiones, y también la que luego haya que entregar.
+        let key = group.join("|");
+        let e = map.entry(key.clone()).or_insert_with(|| Need { key, items: group.to_vec(), fir: 0, other: 0, sources: Vec::new() });
+        if e.fir + e.other == 0 {
+            e.other = 1;
+        }
+        e.sources.splice(0..0, sources);
     }
     map.into_values().collect()
 }
@@ -511,7 +652,7 @@ mod tests {
     fn status(c: &Catalog, p: &Progress, id: &str) -> Status {
         Derived::new(c, p).status[c.index[id]].clone()
     }
-    const ALL: NeedFilter = NeedFilter { tasks: true, hideout: true, only_now: false };
+    const ALL: NeedFilter = NeedFilter { give: true, plant: true, keys: true, hideout: true, only_now: false };
 
     #[test]
     fn prerequisites_gate_and_cascade() {
@@ -533,6 +674,62 @@ mod tests {
         assert!(matches!(status(&c, &p, "b"), Status::Locked(_)));
         p.done.insert("a".into());
         assert_eq!(status(&c, &p, "b"), Status::Available);
+    }
+
+    #[test]
+    fn progress_survives_a_version_change() {
+        // Un campo que esta versión no conoce vuelve a guardarse tal cual.
+        let (p, lost) = read(br#"{"level": 10, "faction": "USEC", "futuro": {"a": [1, 2]}}"#).unwrap();
+        assert!(lost.is_empty() && p.level == 10 && p.faction == "USEC");
+        let again = serde_json::to_value(&p).unwrap();
+        assert_eq!(again["futuro"]["a"][1], 2);
+        // Uno que cambió de formato no se lleva por delante lo demás.
+        let (p, lost) = read(br#"{"level": 10, "done": ["x"], "loyalty": "otra cosa"}"#).unwrap();
+        assert_eq!((p.level, p.done.len(), lost), (10, 1, vec!["loyalty".to_owned()]));
+        assert!(read(b"{roto").is_none());
+        // Archivo tal como lo escribía la primera versión: no cambiar nunca.
+        let first = br#"{"setup_done": true, "season": 2, "season_name": "UNTAR Control", "level": 10, "faction": "BEAR",
+            "loyalty": {"t": 2}, "done": ["a"], "failed": ["b"], "objectives": {"o": 1}, "stock": {"i": {"fir": 1, "other": 4}},
+            "used": {"o": {"i": {"fir": 0, "other": 2}}}, "stations": {"s": 1}, "refs_builders": true, "advanced_hideout": false,
+            "ref_costs": {"l": [5, 6]}, "lang": "Es", "raid_map": "Customs"}"#;
+        let (p, lost) = read(first).unwrap();
+        assert!(lost.is_empty() && p.extra.is_empty() && p.setup_done && p.refs_builders);
+        assert_eq!((p.stock["i"], p.used["o"]["i"].other, p.ref_costs["l"]), (Stock { fir: 1, other: 4 }, 2, (5, 6)));
+        assert_eq!((p.loyalty["t"], p.stations["s"], p.objectives["o"], p.raid_map.as_str()), (2, 1, 1, "Customs"));
+        assert!(p.done.contains("a") && p.failed.contains("b"));
+        // El progreso completo se lee igual que se escribió.
+        let mut p = Progress { level: 33, ..Default::default() };
+        p.stock.insert("x".into(), Stock { fir: 1, other: 2 });
+        p.ref_costs.insert("l".into(), (3, 4));
+        p.stations.insert("s".into(), 2);
+        p.confirmed.insert("c".into());
+        assert_eq!(read(&serde_json::to_vec_pretty(&p).unwrap()).unwrap(), (p, vec![]));
+    }
+
+    #[test]
+    fn copies_are_kept_and_rotated() {
+        let dir = std::env::temp_dir().join(format!("tracktarkov-copias-{}", std::process::id()));
+        for n in 0..COPIES + 5 {
+            store::write(&dir.join(format!("progreso-{n:03}.json")), b"viejo").unwrap();
+        }
+        back_up(&dir, b"nuevo").unwrap();
+        back_up(&dir, b"nuevo").unwrap();
+        let count = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(count, COPIES);
+    }
+
+    #[test]
+    fn marks_follow_a_quest_from_the_wiki_to_tarkov_dev() {
+        let goal = |id: &str| Objective { text: Text::same("Hand over 3 kits"), ..give(id, "kit", 3, true) };
+        let c = cat(vec![Task { wiki_title: "Nueva".into(), objectives: vec![goal("abc")], ..task("t1") }]);
+        let mut p = Progress::default();
+        p.done.insert("wiki:Nueva".into());
+        p.objectives.insert("wiki:Nueva#Hand over 3 kits".into(), 2);
+        p.objectives.insert("wiki:Otra#Algo".into(), 1);
+        assert!(p.migrate(&c));
+        assert!(p.done.contains("t1") && p.objectives["abc"] == 2 && p.objectives.contains_key("wiki:Otra#Algo"));
+        assert!(!p.migrate(&c));
     }
 
     #[test]
@@ -645,6 +842,39 @@ mod tests {
         assert_eq!((n.fir, n.other), (2, 3));
         assert_eq!(n.missing(Stock { fir: 4, other: 0 }), (0, 1));
         assert_eq!(n.missing(Stock { fir: 0, other: 9 }), (2, 0));
+    }
+
+    #[test]
+    fn one_key_is_enough_for_every_quest() {
+        let locked = |id: &str, keys: &[&str]| Objective {
+            id: id.into(), kind: "visit".into(), count: 1, keys: vec![keys.iter().map(|k| k.to_string()).collect()], ..Default::default()
+        };
+        let plant = Objective { kind: "plantItem".into(), ..give("m", "marker", 2, false) };
+        let c = cat(vec![
+            Task { objectives: vec![locked("1", &["206"]), locked("2", &["206"]), plant], ..task("a") },
+            Task { objectives: vec![locked("3", &["206"]), locked("4", &["220"]), give("5", "220", 1, false)], ..task("b") },
+        ]);
+        let mut p = Progress::default();
+        let list = |p: &Progress, f| needs(&c, p, &Derived::new(&c, p), f).into_iter().map(|n| (n.key, n.fir + n.other, n.sources.len())).collect::<Vec<_>>();
+        let want = |k: &str, n, s| (k.to_owned(), n, s);
+        assert_eq!(list(&p, ALL), [want("206", 1, 2), want("220", 1, 2), want("marker", 2, 1)]);
+        assert_eq!(list(&p, NeedFilter { keys: false, plant: false, ..ALL }), [want("220", 1, 1)]);
+        p.done.insert("a".into());
+        p.objectives.insert("3".into(), 1);
+        assert_eq!(list(&p, ALL), [want("220", 1, 2)]);
+    }
+
+    #[test]
+    fn either_key_counts_and_is_stored_once() {
+        let o = Objective { id: "1".into(), kind: "visit".into(), count: 1, keys: vec![vec!["219".into(), "220".into()]], ..Default::default() };
+        let c = cat(vec![Task { objectives: vec![o], ..task("a") }]);
+        let mut p = Progress::default();
+        let n = needs(&c, &p, &Derived::new(&c, &p), ALL).remove(0);
+        let one = Stock { fir: 0, other: 1 };
+        assert_eq!(n.store(&p, one), ("219".to_owned(), one));
+        p.stock.insert("220".into(), one);
+        assert_eq!((n.stock(&p), n.missing(n.stock(&p))), (one, (0, 0)));
+        assert_eq!(n.store(&p, Stock::default()), ("220".to_owned(), Stock::default()));
     }
 
     #[test]

@@ -1,0 +1,28 @@
+# Al subir una etiqueta vX.Y.Z compila el programa y lo publica: es lo que baja el botón Actualizar.
+name: Versión
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions: {}
+jobs:
+  publicar:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: La etiqueta coincide con Cargo.toml
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" target/release/tracktarkov.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "TrackTarkov ${GITHUB_REF_NAME#v}" --notes "$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)" --jq .message)"

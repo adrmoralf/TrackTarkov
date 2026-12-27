@@ -7,12 +7,14 @@ mod raid;
 mod setup;
 mod theme;
 mod tree;
+mod version;
 #[cfg(test)]
 mod tests;
 
 use crate::{images::Images, model::*, progress::*, store, sync::{self, Change, Msg}, wiki::{self, Wiki}};
 use eframe::egui::{self, *};
-use std::sync::mpsc::Receiver;
+use std::f32::consts::PI;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use theme::*;
 
@@ -21,8 +23,8 @@ pub enum Tab {
     Raid,
     Quests,
     Items,
-    Tree,
     Hideout,
+    Tree,
     News,
 }
 
@@ -34,6 +36,7 @@ pub enum Action {
     /// Objetivos hechos en la raid de ese mapa.
     Here { task: usize, goals: Vec<usize>, map: String },
     Map(String),
+    Layers(MapLayers),
     Stock(String, Stock),
     Station { station: usize, level: u8, spend: bool },
     RefCost(String, (u32, u32)),
@@ -69,6 +72,8 @@ struct Toast {
     text: String,
     until: Instant,
     undo: bool,
+    /// Cuándo ha salido, en el reloj de egui.
+    born: Option<f64>,
 }
 
 pub struct App {
@@ -92,6 +97,11 @@ pub struct App {
     error: Option<String>,
     next_sync: Instant,
     toast: Option<Toast>,
+    version: version::State,
+    /// Pantalla que se ve, cuándo se ha abierto y desde qué lado entra.
+    page: (i8, f64, f32),
+    /// Giro del icono de actualizar.
+    turn: f32,
 }
 
 const SYNC_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -122,6 +132,9 @@ impl App {
             status: "Buscando actualizaciones".into(),
             next_sync: Instant::now() + SYNC_EVERY,
             toast: None,
+            version: version::State::new(ctx),
+            page: (i8::MIN, 0.0, 0.0),
+            turn: 0.0,
         }
     }
 
@@ -135,7 +148,12 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.imgs.poll(ctx);
-        while let Some(msg) = self.job.as_ref().and_then(|r| r.try_recv().ok()) {
+        while let Some(rx) = &self.job {
+            let msg = match rx.try_recv() {
+                Ok(m) => m,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => Msg::Failed("La actualización se ha parado sin terminar. Vuelve a intentarlo.".into()),
+            };
             match msg {
                 Msg::Status(s) => self.status = s,
                 Msg::Failed(e) => {
@@ -190,13 +208,13 @@ impl App {
     }
 
     fn say(&mut self, text: String, undo: bool) {
-        self.toast = Some(Toast { text, undo, until: Instant::now() + Duration::from_secs(6) });
+        self.toast = Some(Toast { text, undo, until: Instant::now() + Duration::from_secs(6), born: None });
     }
 
     fn undo(&mut self) {
         if let Some(p) = self.undo.take() {
-            let raid_map = std::mem::take(&mut self.p.raid_map);
-            self.p = Progress { raid_map, ..p };
+            let (raid_map, map_layers) = (std::mem::take(&mut self.p.raid_map), self.p.map_layers);
+            self.p = Progress { raid_map, map_layers, ..p };
             self.d = Derived::new(&self.cat, &self.p);
             self.report(self.p.save());
             self.toast = None;
@@ -205,7 +223,7 @@ impl App {
 
     fn apply(&mut self, actions: Vec<Action>, ctx: &egui::Context) {
         let before = self.p.clone();
-        let mut map = None;
+        let (mut map, mut layers) = (None, self.p.map_layers);
         for a in actions {
             let cat = &self.cat;
             match a {
@@ -228,7 +246,7 @@ impl App {
                     let id = cat.tasks[i].id.clone();
                     self.p.done.remove(&id);
                     self.p.failed.insert(id);
-                    let text = format!("{}: fallida", &cat.tasks[i].name.en);
+                    let text = format!("{}: fallida", cat.tasks[i].name.en);
                     self.say(text, true);
                 }
                 Action::Objective(t, o, v) => self.p.set_objective(&cat.tasks[t].objectives[o], v),
@@ -250,13 +268,14 @@ impl App {
                     self.say(text, true);
                 }
                 Action::Map(m) => map = Some(m),
+                Action::Layers(l) => layers = l,
                 Action::Stock(k, s) => {
                     if s == Stock::default() { self.p.stock.remove(&k); } else { self.p.stock.insert(k, s); }
                 }
                 Action::Station { station, level, spend } => {
                     let s = &cat.stations[station];
                     self.p.set_station(s, level, spend);
-                    let text = format!("{}: nivel {level}", &s.name.en);
+                    let text = format!("{}: nivel {level}", s.name.en);
                     self.say(text, true);
                 }
                 Action::RefCost(id, c) => {
@@ -291,6 +310,10 @@ impl App {
             self.d = Derived::new(&self.cat, &self.p);
             self.report(self.p.save());
         }
+        if layers != self.p.map_layers {
+            self.p.map_layers = layers;
+            self.report(self.p.save());
+        }
         // Cambiar de mapa no es algo que deshacer.
         if let Some(m) = map && m != self.p.raid_map {
             self.p.raid_map = m;
@@ -303,14 +326,23 @@ impl App {
             ui.label(head("TrackTarkov", 20.0));
             ui.add_space(14.0);
             ui.spacing_mut().item_spacing.x = 4.0;
+            // El fondo de la pestaña elegida se desliza de una a otra.
+            let (pill, mut here) = (ui.painter().add(Shape::Noop), None);
             let news = if self.unseen > 0 { format!("Novedades {}", self.unseen) } else { "Novedades".into() };
             for (tab, name) in [
-                (Tab::Raid, "Raid"), (Tab::Quests, "Misiones"), (Tab::Items, "Objetos"), (Tab::Tree, "Árbol"),
-                (Tab::Hideout, "Hideout"), (Tab::News, news.as_str()),
+                (Tab::Raid, "Raid"), (Tab::Quests, "Misiones"), (Tab::Items, "Objetos"), (Tab::Hideout, "Hideout"),
+                (Tab::Tree, "Árbol"), (Tab::News, news.as_str()),
             ] {
                 let on = self.tab == tab;
-                let text = RichText::new(name).font(medium(16.0)).color(if on { INK } else { MUTED });
-                let r = ui.add(Button::new(text).fill(if on { ACCENT } else { DEEP }).stroke(Stroke::NONE));
+                let id = Id::unique(("pestaña", tab as i8));
+                let ink = MUTED.lerp_to_gamma(INK, flip(ui.ctx(), id, on, 0.24).powi(2));
+                let back = ui.painter().add(Shape::Noop);
+                let r = ui.add(Button::new(RichText::new(name).font(medium(16.0)).color(ink)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE));
+                let over = flip(ui.ctx(), id.with("encima"), r.hovered() && !on, 0.12);
+                ui.painter().set(back, Shape::rect_filled(r.rect, 5.0, PANEL.gamma_multiply(over)));
+                if on {
+                    here = Some(r.rect);
+                }
                 if r.clicked() {
                     self.tab = tab;
                     if tab == Tab::News {
@@ -318,28 +350,35 @@ impl App {
                     }
                 }
             }
+            if let Some(r) = here {
+                let id = Id::unique("pestaña elegida");
+                let (x, w) = (glide(ui.ctx(), id, r.left(), 0.24), glide(ui.ctx(), id.with("ancho"), r.width(), 0.24));
+                ui.painter().set(pill, Shape::rect_filled(Rect::from_min_size(pos2(x, r.top()), vec2(w, r.height())), 5.0, ACCENT));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                quiet(ui);
-                if ui.button("Personaje").clicked() {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if tool(ui, Glyph::Person, "Personaje", false).clicked() {
                     out.push(Action::Setup);
                 }
                 let (now, other) = if self.p.lang == Lang::Es { ("ES", Lang::En) } else { ("EN", Lang::Es) };
-                if ui.button(now).on_hover_text("Idioma de las explicaciones de las misiones").clicked() {
+                let name = if self.p.lang == Lang::Es { "Explicaciones en español. Pulsa para verlas en inglés" } else { "Explicaciones en inglés. Pulsa para verlas en español" };
+                if tool(ui, Glyph::Speech(now), name, false).clicked() {
                     out.push(Action::Language(other));
                 }
-                let mut level = self.p.level;
-                let drag = DragValue::new(&mut level).range(1..=79).speed(0.1).prefix("Nivel  ").update_while_editing(false);
-                if ui.add(drag).on_hover_text("Tu nivel. Arrastra o haz clic para escribirlo.").changed() {
-                    out.push(Action::Level(level));
-                }
-                if self.job.is_some() {
-                    ui.add(Label::new(muted(&self.status)).truncate());
-                    ui.add(Spinner::new().size(16.0).color(ICE));
-                } else {
-                    if ui.button("Actualizar").on_hover_text(format!("Datos de {}", ago(self.cat.updated_at))).clicked() {
-                        out.push(Action::Refresh);
+                let level = self.p.level;
+                let r = tool(ui, Glyph::Level(&level.to_string()), &format!("Nivel {level}. Pulsa para cambiarlo"), false);
+                menu(ui, &r).show(|ui| {
+                    ui.label(head("Tu nivel", 17.0));
+                    if let Some(n) = stepper(ui, level, 79) {
+                        out.push(Action::Level(n.max(1)));
                     }
+                });
+                let name = if self.version.waiting() { "Hay una versión nueva del programa" } else { "Versión del programa" };
+                let r = tool(ui, Glyph::Version, name, self.version.waiting());
+                menu(ui, &r).show(|ui| self.version.menu(ui));
+                let name = if self.job.is_some() { self.status.clone() } else { format!("Actualizar los datos. Son de {}", ago(self.cat.updated_at)) };
+                if tool(ui, Glyph::Refresh(self.turn), &name, false).clicked() {
+                    out.push(Action::Refresh);
                 }
             });
         });
@@ -389,10 +428,58 @@ pub fn ago(t: u64) -> String {
     }
 }
 
+/// Panel que se abre debajo de un botón.
+fn menu<'a>(ui: &Ui, r: &'a Response) -> Popup<'a> {
+    Popup::from_toggle_button_response(r).close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .frame(Frame::popup(ui.style()).fill(PANEL).stroke(Stroke::new(1.0, EDGE)).inner_margin(Margin::same(14)))
+}
+
+impl App {
+    /// Hueco de la pantalla actual, que entra desde el lado de su pestaña.
+    fn page(&mut self, ui: &mut Ui) -> Ui {
+        let at = if self.setup.is_some() { -1 } else { self.tab as i8 };
+        if at != self.page.0 {
+            self.page = (at, clock(ui.ctx()), if at > self.page.0 { 1.0 } else { -1.0 });
+        }
+        let t = ease(since(ui.ctx(), self.page.1, 0.26));
+        let area = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(area, 0.0, BG);
+        let area = area.translate(vec2((1.0 - t) * 30.0 * self.page.2, 0.0));
+        let mut page = ui.new_child(UiBuilder::new().id_salt("pantalla").max_rect(area));
+        page.multiply_opacity(t);
+        page
+    }
+
+    /// El icono gira mientras se actualiza y, al acabar, termina la media vuelta.
+    fn spin(&mut self, ctx: &egui::Context) {
+        let step = ctx.input(|i| i.stable_dt).min(0.1) * 4.5;
+        if still(ctx) || self.job.is_none() && self.turn == 0.0 {
+            self.turn = 0.0;
+            return;
+        }
+        let end = (self.turn / PI).floor() * PI + PI;
+        self.turn += step;
+        if self.job.is_none() && self.turn >= end {
+            self.turn = 0.0;
+        }
+        ctx.request_repaint();
+    }
+}
+
 impl eframe::App for App {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        BG.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         fit(ctx);
+        if self.p.still != still(ctx) {
+            let secs = if self.p.still { 0.0 } else { 0.12 };
+            ctx.all_styles_mut(|s| s.animation_time = secs);
+        }
         self.poll(ctx);
+        self.version.poll(ctx);
+        self.spin(ctx);
         let typing = ctx.memory(|m| m.focused().is_some());
         if !typing && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
             self.undo();
@@ -404,11 +491,13 @@ impl eframe::App for App {
         let mut out = Vec::new();
 
         if self.setup.is_some() && !self.cat.tasks.is_empty() {
-            self.show_setup(ui);
+            let mut page = self.page(ui);
+            self.show_setup(&mut page);
             return;
         }
         Panel::top("cabecera").exact_size(54.0).show_separator_line(false)
             .frame(Frame::new().fill(DEEP).inner_margin(Margin { left: 26, right: 16, top: 0, bottom: 0 })).show(ui, |ui| self.header(ui, &mut out));
+        self.version.banner(ui);
         if !self.cat.tasks.is_empty() && matches!(self.tab, Tab::Quests | Tab::Tree) {
             Panel::top("marcha").show_separator_line(false)
                 .frame(Frame::new().fill(BG).inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 2 })).show(ui, |ui| self.season_strip(ui));
@@ -471,6 +560,7 @@ impl eframe::App for App {
                 });
             });
         } else {
+            let ui = &mut self.page(ui);
             let mut cx = Ctx {
                 cat: &self.cat, p: &self.p, d: &self.d, wiki: &self.wiki, imgs: &mut self.imgs, out: &mut out,
             };
@@ -490,17 +580,22 @@ impl eframe::App for App {
 
 impl App {
     fn show_toast(&mut self, ctx: &egui::Context) {
-        let Some(t) = &self.toast else { return };
+        let Some(t) = &mut self.toast else { return };
         let now = Instant::now();
         if now >= t.until {
             self.toast = None;
             return;
         }
-        ctx.request_repaint_after(t.until - now);
+        // Sube al salir y se apaga al irse.
+        let left = t.until - now;
+        let come = ease(since(ctx, *t.born.get_or_insert_with(|| clock(ctx)), 0.22));
+        let go = if still(ctx) { 1.0 } else { (left.as_secs_f32() / 0.25).min(1.0) };
+        ctx.request_repaint_after(if go < 1.0 { Duration::ZERO } else { left.saturating_sub(Duration::from_millis(250)).max(Duration::from_millis(1)) });
         let mut undo = false;
         // En la raid se pone por encima de la franja de equipo.
         let up = if self.tab == Tab::Raid && self.setup.is_none() { 190.0 } else { 18.0 };
-        Area::new(Id::unique("aviso")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -up)).order(Order::Foreground).show(ctx, |ui| {
+        Area::new(Id::unique("aviso")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -up + 22.0 * (1.0 - come))).order(Order::Foreground).show(ctx, |ui| {
+            ui.multiply_opacity(come * go);
             Frame::new().fill(TEXT).corner_radius(6).inner_margin(Margin::symmetric(16, 9)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&t.text).font(medium(16.0)).color(DEEP));
@@ -533,7 +628,7 @@ impl App {
             }
             setup::Result::Reset => match self.p.archive() {
                 Ok(path) => {
-                    self.p = Progress { lang: self.p.lang, ..Default::default() };
+                    self.p = Progress { lang: self.p.lang, still: self.p.still, ..Default::default() };
                     self.undo = None;
                     self.setup = Some(setup::State::new(&self.p, false));
                     self.d = Derived::new(&self.cat, &self.p);

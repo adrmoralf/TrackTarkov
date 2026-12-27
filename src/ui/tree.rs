@@ -27,13 +27,17 @@ pub struct State {
     zoom: f32,
     faction: String,
     center: bool,
+    /// Hacia dónde se mueve la vista.
+    goal: Option<(f32, Vec2)>,
+    /// Cuándo se ha dibujado este árbol: aparece por columnas.
+    born: f64,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             focus: None, dirty: true, scope: Scope::First, chain: false, layout: Default::default(),
-            pan: vec2(30.0, 30.0), zoom: 1.0, faction: String::new(), center: false,
+            pan: vec2(30.0, 30.0), zoom: 1.0, faction: String::new(), center: false, goal: None, born: 0.0,
         }
     }
 }
@@ -63,7 +67,7 @@ impl State {
             let set = self.members(cx);
             self.layout = layout(cx.cat, &set, self.chain);
             (self.dirty, self.faction) = (false, cx.p.faction.clone());
-            self.center = true;
+            (self.center, self.goal, self.born) = (true, None, clock(ui.ctx()));
         }
         CentralPanel::default().frame(panel(BG, 0)).show(ui, |ui| self.canvas(ui, cx));
     }
@@ -71,7 +75,7 @@ impl State {
     fn controls(&mut self, ui: &mut Ui, cx: &Ctx) {
         ui.horizontal_wrapped(|ui| {
             if self.chain && let Some(i) = self.focus {
-                ui.label(format!("Cadena de {}", &cx.cat.tasks[i].name.en));
+                ui.label(format!("Cadena de {}", cx.cat.tasks[i].name.en));
                 if ui.button("Ver el árbol completo").clicked() {
                     (self.chain, self.dirty) = (false, true);
                 }
@@ -97,7 +101,8 @@ impl State {
                 self.dirty |= old != self.scope;
             }
             if ui.button("Centrar").clicked() {
-                (self.center, self.zoom) = (true, 1.0);
+                self.goal = Some((1.0, vec2(30.0, 20.0)));
+                self.center = self.chain;
             }
             for (n, c) in [("Completada", GREEN), ("Disponible", ACCENT), ("Bloqueada", EDGE)] {
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
@@ -153,17 +158,34 @@ impl State {
         }
         if std::mem::take(&mut self.center) {
             let at = self.focus.filter(|_| self.chain).and_then(|f| self.layout.nodes.iter().find(|n| n.0 == f)).map(|n| n.1);
-            self.pan = at.map_or(vec2(30.0, 20.0), |p| rect.size() / 2.0 - (p + NODE / 2.0) * self.zoom);
+            let z = self.goal.map_or(self.zoom, |g| g.0);
+            let pan = at.map_or(vec2(30.0, 20.0), |p| rect.size() / 2.0 - (p + NODE / 2.0) * z);
+            match &mut self.goal {
+                Some(g) => g.1 = pan,
+                None => self.pan = pan,
+            }
+        }
+        if r.dragged() {
+            self.goal = None;
         }
         self.pan += r.drag_delta();
         if r.contains_pointer() && let Some(m) = ui.input(|i| i.pointer.hover_pos()) {
             let k = ui.input(|i| (i.smooth_scroll_delta().y * 0.0025).exp() * i.zoom_delta());
+            if k != 1.0 {
+                self.goal = None;
+            }
             let z = (self.zoom * k).clamp(0.25, 2.0);
             let at = m - rect.min;
             self.pan = at - (at - self.pan) * (z / self.zoom);
             self.zoom = z;
         }
+        if let Some(g) = self.goal && chase(ui.ctx(), &mut self.zoom, &mut self.pan, g) {
+            self.goal = None;
+        }
         let (z, pan) = (self.zoom, self.pan);
+        let (ctx, base, born) = (ui.ctx().clone(), ui.opacity(), self.born);
+        let show = |x: f32| ease(since(&ctx, born + f64::from((x / STEP.x * 0.05).min(0.5)), 0.3));
+        let column: HashMap<usize, f32> = self.layout.nodes.iter().map(|(i, p)| (*i, show(p.x))).collect();
         let place = |p: Vec2| Rect::from_min_size(rect.min + pan + p * z, NODE * z);
         let pos: HashMap<usize, Rect> = self.layout.nodes.iter().map(|(i, p)| (*i, place(*p))).collect();
         let hot = r.hover_pos().and_then(|m| pos.iter().find(|(_, r)| r.contains(m)).map(|(i, _)| *i));
@@ -176,6 +198,7 @@ impl State {
             }
             let lit = hot.is_some_and(|h| h == *a || h == *b);
             let color = if lit { ICE } else if cx.d.status[*a] == Status::Done { GREEN.gamma_multiply(0.6) } else { EDGE.gamma_multiply(0.7) };
+            let color = color.gamma_multiply(column[a].min(column[b]));
             let dx = vec2(((to.x - from.x) * 0.5).max(20.0 * z), 0.0);
             p.add(epaint::CubicBezierShape::from_points_stroke([from, from + dx, to - dx, to], false, Color32::TRANSPARENT, Stroke::new(if lit { 2.5 } else { 1.6 }, color)));
         }
@@ -184,6 +207,8 @@ impl State {
             if !rect.intersects(b) {
                 continue;
             }
+            ui.set_opacity(base * column[i]);
+            let p = ui.painter_at(rect);
             let t = &cx.cat.tasks[*i];
             let (line, text) = match cx.d.status[*i] {
                 Status::Done => (GREEN, MUTED),
@@ -203,6 +228,7 @@ impl State {
             let g = p.layout_job(job);
             p.galley(pos2(face.right() + 6.0 * z, b.center().y - g.size().y / 2.0), g, text);
         }
+        ui.set_opacity(base);
         if let Some(i) = hot {
             ui.set_cursor_icon(CursorIcon::PointingHand);
             if r.clicked() {

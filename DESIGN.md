@@ -96,6 +96,18 @@ Esquinas poco redondas y casillas cuadradas. En el plano, un número relleno es 
 - **Contador (`stepper`, `sign`):** menos, cantidad y más.
 - **Etiqueta (`tag`):** una condición, como Kappa.
 
+- **Icono de la barra (`tool`, `Glyph`):** dibujo de línea de 2 px sin fondo; el nombre sale al pasar el ratón. El nivel va dentro de un galón y el idioma, dentro de un bocadillo. Con fondo de acento, pide atención (hay versión nueva).
+
+## Motion
+
+Las piezas están en `theme.rs`: `since`, `ease`, `pop`, `flip`, `glide` y `chase`.
+
+- La pantalla entra desde el lado de su pestaña y el fondo de la pestaña elegida se desliza hasta ella.
+- Al abrir un mapa aparece el plano y luego saltan las marcas, una tras otra. Los botones de zoom mueven la vista poco a poco.
+- Marcar algo hecho lanza una onda; las barras y los puntos de nivel se llenan.
+- **Todas acaban**, en menos de un segundo. En reposo la ventana no se redibuja, porque hay un juego al lado.
+- «Quitar las animaciones», en Personaje, las deja en cero.
+
 ## Do's and Don'ts
 
 - **Sí:** enseñar primero lo que falta y decir qué no se puede comprobar.

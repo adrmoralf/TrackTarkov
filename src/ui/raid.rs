@@ -9,11 +9,19 @@ pub struct State {
     zoom: f32,
     pan: Vec2,
     shown: String,
+    /// Planta que se ve; 0 es la principal.
+    floor: usize,
+    /// Hacia dónde se mueve la vista con los botones.
+    goal: Option<(f32, Vec2)>,
+    /// Cuándo se ha abierto el mapa, con qué dibujo y cuándo han salido las marcas.
+    opened: f64,
+    drawn: (String, f64),
+    marks: Option<f64>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { hover: None, zoom: 1.0, pan: Vec2::ZERO, shown: String::new() }
+        Self { hover: None, zoom: 1.0, pan: Vec2::ZERO, shown: String::new(), floor: 0, goal: None, opened: 0.0, drawn: (String::new(), 0.0), marks: None }
     }
 }
 
@@ -31,7 +39,7 @@ impl State {
             return;
         };
         if self.shown != map.name {
-            *self = Self { shown: map.name.clone(), ..Default::default() };
+            *self = Self { shown: map.name.clone(), opened: clock(ui.ctx()), ..Default::default() };
         }
 
         let side = (ui.available_width() * 0.27).clamp(310.0, 470.0);
@@ -56,7 +64,11 @@ impl State {
         let area = ui.available_rect_before_wrap();
         let mut facts = vec![format!("{} min", map.minutes)];
         if !map.players.is_empty() {
-            facts.push(format!("{} jugadores", map.players.replace('-', " a ")));
+            facts.push(match map.players.split_once('-') {
+                Some((a, b)) if a != b => format!("{a} a {b} jugadores"),
+                Some((n, _)) => format!("{n} jugadores"),
+                None => format!("{} jugadores", map.players),
+            });
         }
         let p = ui.painter().clone();
         let full = p.layout_no_wrap(map.name.clone(), display(62.0), TEXT).size().x;
@@ -70,7 +82,9 @@ impl State {
         let mut spot = low;
         if let Some(plan) = &map.plan {
             let beside = Rect::from_min_max(pos2(end, area.top()), area.max);
-            let wide = |r: Rect| r.width().min(r.height() * plan.ratio());
+            let view = extent(plan, map);
+            let ratio = plan.ratio() * view.width() / view.height();
+            let wide = |r: Rect| r.width().min((r.height() - BAR) * ratio);
             if wide(beside) > wide(low) {
                 spot = beside;
             }
@@ -80,12 +94,15 @@ impl State {
             None => {
                 let mut c = ui.new_child(UiBuilder::new().max_rect(low).id_salt("sin plano"));
                 c.label(muted("No hay un plano dibujado de este mapa."));
-                exits(&mut c, map);
+                exits(&mut c, cx, map);
                 None
             }
         };
-        p.galley(area.min - vec2(2.0, 14.0), name, TEXT);
-        p.galley(area.min + vec2(0.0, 64.0), facts, MUTED);
+        let t = ease(since(ui.ctx(), self.opened, 0.3));
+        let mut title = p.clone();
+        title.multiply_opacity(t);
+        title.galley(area.min - vec2(2.0 + 16.0 * (1.0 - t), 14.0), name, TEXT);
+        title.galley(area.min + vec2(-16.0 * (1.0 - t), 64.0), facts, MUTED);
 
         let nav = Rect::from_min_max(pos2(area.left() - 10.0, below), pos2(area.left() + NAV, area.bottom()));
         let mut c = ui.new_child(UiBuilder::new().max_rect(nav).id_salt("mapas"));
@@ -95,44 +112,77 @@ impl State {
 
     /// Dibuja el plano. Devuelve la ficha cuyo punto está bajo el ratón.
     fn canvas(&mut self, ui: &mut Ui, cx: &mut Ctx, plan: &Plan, map: &MapInfo, now: &Raid, rect: Rect) -> Option<usize> {
+        let (bar, rect) = rect.split_top_bottom_at_y(rect.top() + BAR);
         let r = ui.interact(rect, ui.scope_id().with("plano"), Sense::click_and_drag());
-        let fit = vec2(rect.width(), rect.width() / plan.ratio());
-        let fit = if fit.y > rect.height() { vec2(rect.height() * plan.ratio(), rect.height()) } else { fit };
+        // El dibujo, con margen para las salidas que quedan fuera de él.
+        let view = extent(plan, map);
+        let ratio = plan.ratio() * view.width() / view.height();
+        let fit = vec2(rect.width(), rect.width() / ratio);
+        let fit = if fit.y > rect.height() { vec2(rect.height() * ratio, rect.height()) } else { fit };
         if r.double_clicked() {
-            (self.zoom, self.pan) = (1.0, Vec2::ZERO);
+            self.goal = Some((1.0, Vec2::ZERO));
         }
+        let ctx = ui.ctx().clone();
         if let Some(m) = ui.input(|i| i.pointer.hover_pos()).filter(|m| r.contains_pointer() && rect.contains(*m)) {
             let k = ui.input(|i| (i.smooth_scroll_delta().y * 0.0025).exp() * i.zoom_delta());
-            let z = (self.zoom * k).clamp(1.0, 6.0);
-            let from = m - rect.center();
-            self.pan = from - (from - self.pan) * (z / self.zoom);
-            self.zoom = z;
+            if k != 1.0 {
+                let (z, from) = ((self.zoom * k).clamp(1.0, 8.0), m - rect.center());
+                self.pan = from - (from - self.pan) * (z / self.zoom);
+                (self.zoom, self.goal) = (z, None);
+            }
+        }
+        let slack = |zoom: f32| (fit * zoom - rect.size()).max(Vec2::ZERO) / 2.0;
+        if let Some(k) = self.toolbar(ui, cx, plan, bar) {
+            let (zoom, pan) = self.goal.unwrap_or((self.zoom, self.pan));
+            let z = (zoom * k).clamp(1.0, 8.0);
+            self.goal = Some((z, (pan * (z / zoom)).clamp(-slack(z), slack(z))));
+        }
+        if r.dragged() {
+            self.goal = None;
         }
         self.pan += r.drag_delta();
-        let slack = (fit * self.zoom - rect.size()).max(Vec2::ZERO) / 2.0;
+        if let Some(g) = self.goal && chase(&ctx, &mut self.zoom, &mut self.pan, g) {
+            self.goal = None;
+        }
+        let slack = slack(self.zoom);
         self.pan = self.pan.clamp(-slack, slack);
         let sheet = Rect::from_center_size(rect.center() + self.pan, fit * self.zoom);
-        let to = |(x, z): (f32, f32)| {
+        let at = |uv: Pos2| sheet.min + sheet.size() * ((uv - view.min) / view.size());
+        let to = |x: f32, z: f32| {
             let (u, v) = plan.place(x, z);
-            sheet.min + sheet.size() * vec2(u, v)
+            at(pos2(u, v))
         };
         let p = ui.painter_at(rect);
-        match cx.imgs.get(&plan.key) {
+        let image = plan.image(self.floor);
+        cx.imgs.keep_plans(&[&plan.key, &image]);
+        match cx.imgs.get(&image) {
             Ok(Some(t)) => {
-                p.image(t.id(), sheet, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if self.drawn.0 != image {
+                    self.drawn = (image.clone(), clock(&ctx));
+                }
+                self.marks.get_or_insert(clock(&ctx) + 0.12);
+                let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                let come = ease(since(&ctx, self.drawn.1, 0.4));
+                let sheet = Rect::from_min_max(at(whole.min), at(whole.max)).scale_from_center(0.96 + 0.04 * come);
+                p.image(t.id(), sheet, whole, Color32::WHITE.gamma_multiply(come));
             }
             Ok(None) => {
                 p.text(rect.center(), Align2::CENTER_CENTER, "Dibujando el plano", medium(16.0), MUTED);
             }
             Err(()) => {
+                self.marks.get_or_insert(clock(&ctx));
                 p.text(rect.center(), Align2::CENTER_CENTER, "No se ha podido dibujar el plano. Pulsa Actualizar.", medium(16.0), MUTED);
             }
         }
 
+        // Las marcas saltan una tras otra cuando ya se ve el plano.
+        let on = if self.marks.is_some() { cx.p.map_layers } else { MapLayers::NONE };
+        let start = self.marks.unwrap_or_default();
+        let jump = |i: usize| pop(since(&ctx, start + i.min(24) as f64 * 0.02, 0.3)).max(0.0);
         let radius = 12.0;
         let mut pins: Vec<(usize, Pos2)> = Vec::new();
-        for (n, s) in now.stops.iter().enumerate() {
-            for at in s.spots.iter().map(|s| to(*s)) {
+        for (n, s) in now.stops.iter().enumerate().filter(|_| on.goals) {
+            for at in s.spots.iter().map(|s| to(s.0, s.1)) {
                 if !pins.iter().any(|(m, q)| *m == n && q.distance(at) < radius * 2.2) {
                     pins.push((n, at));
                 }
@@ -140,41 +190,80 @@ impl State {
         }
         spread(&mut pins, radius * 2.0 + 3.0);
 
-        // Las extracciones van debajo de los objetivos y su nombre busca un hueco libre.
         let mut busy: Vec<Rect> = pins.iter().map(|(_, c)| Rect::from_center_size(*c, Vec2::splat(radius * 2.0))).collect();
         let credit = ui.put(Rect::from_min_size(rect.left_bottom() - vec2(0.0, 18.0), vec2(150.0, 18.0)), |ui: &mut Ui| {
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.hyperlink_to(RichText::new("Plano: the-hideout").size(12.5).color(MUTED), PLANS_URL)).inner
+            let (text, url) = if plan.key.starts_with(TILES) { ("Plano: tarkov.dev", "https://tarkov.dev") } else { ("Plano: the-hideout", PLANS_URL) };
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.hyperlink_to(RichText::new(text).size(12.5).color(MUTED), url)).inner
         });
         busy.push(credit.rect);
-        credit.on_hover_text("De tarkov-dev-svg-maps, por Shebuka y colaboradores. Licencia CC BY-NC-SA 4.0. Colores cambiados.");
-        let pointer = r.hover_pos();
-        for e in &map.exits {
-            let c = to((e.x, e.z));
-            if !rect.contains(c) {
-                continue;
-            }
-            let tip = vec![c + vec2(0.0, -6.0), c + vec2(6.0, 5.0), c + vec2(-6.0, 5.0)];
-            p.add(Shape::convex_polygon(tip, ICE, Stroke::new(1.5, DEEP)));
-            let g = p.layout_no_wrap(e.name.en.clone(), medium(13.0), ICE);
-            let s = g.size();
-            let spots = [vec2(10.0, -s.y / 2.0), vec2(-10.0 - s.x, -s.y / 2.0), vec2(-s.x / 2.0, 8.0), vec2(-s.x / 2.0, -9.0 - s.y)];
-            let free = spots.iter().map(|d| Rect::from_min_size(c + *d, s))
-                .find(|b| rect.shrink(2.0).contains_rect(*b) && !busy.iter().any(|o| o.intersects(*b)));
-            if let Some(b) = free {
-                for d in [vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0)] {
-                    p.galley_with_override_text_color(b.min + d, g.clone(), DEEP);
-                }
-                p.galley(b.min, g, ICE);
-                busy.push(b);
-            } else if pointer.is_some_and(|m| m.distance(c) < 12.0) {
-                r.clone().on_hover_text(format!("Extracción: {}", &e.name.en));
-            }
-            busy.push(Rect::from_center_size(c, Vec2::splat(14.0)));
+        if !plan.key.starts_with(TILES) {
+            credit.on_hover_text("De tarkov-dev-svg-maps, por Shebuka y colaboradores. Licencia CC BY-NC-SA 4.0. Colores cambiados.");
         }
 
+        // Las marcas van debajo de los objetivos. Primero se colocan todas y luego los
+        // nombres, por orden de importancia, donde quede un hueco.
+        let mut tips: Vec<(Pos2, Tip)> = Vec::new();
+        let mut names: Vec<(Pos2, &str, Color32)> = Vec::new();
+        let wanted: Vec<&str> = now.kit.iter().flat_map(|k| &k.items).map(String::as_str).collect();
+        for e in map.exits.iter().filter(|e| (on.pmc && e.pmc) || (on.scav && e.scav)) {
+            let c = to(e.x, e.z);
+            let color = if e.pmc { ICE } else { MUTED };
+            names.push((c, &e.name.en, color));
+            tips.push((c, Tip { sign: Sign::Exit { scav: !e.pmc, open: e.needs.is_empty() }, title: &e.name.en, about: side(e).into(), needs: &e.needs, item: e.item.as_deref() }));
+        }
+        for q in &map.places {
+            let (show, sign, about) = match q.kind {
+                Kind::Transit => (on.transits, Sign::Transit, "Paso a otro mapa".to_owned()),
+                Kind::Lock => {
+                    let mine = wanted.contains(&q.name.as_str());
+                    (on.locks || (on.goals && mine), Sign::Lock, if mine { "La pide una de tus misiones" } else { "Cerradura" }.to_owned())
+                }
+                Kind::Switch => (on.switches, Sign::Switch, "Palanca o botón".to_owned()),
+                Kind::Boss => (on.bosses, Sign::Boss, format!("Aparece aquí en el {} % de las raids", (q.size * 100.0).round().max(1.0))),
+                Kind::Name => (false, Sign::Lock, String::new()),
+            };
+            if !show {
+                continue;
+            }
+            let c = to(q.x, q.z);
+            let title = if q.kind == Kind::Lock { cx.cat.item_name(&q.name) } else { &q.name };
+            match q.kind {
+                Kind::Transit => names.push((c, title, BLUE)),
+                Kind::Boss => names.push((c, title, RED)),
+                _ => {}
+            }
+            tips.push((c, Tip { sign, title, about, needs: &q.needs, item: if q.kind == Kind::Lock { None } else { q.item.as_deref() } }));
+        }
+        tips.retain(|(c, _)| rect.contains(*c));
+        // Las salidas van las primeras de la lista: al revés quedan encima de lo demás.
+        for (i, (c, t)) in tips.iter().enumerate().rev() {
+            t.sign.draw(&p, *c, jump(i));
+            busy.push(Rect::from_center_size(*c, Vec2::splat(15.0)));
+        }
+        let mut ink = p.clone();
+        ink.multiply_opacity(ease(since(&ctx, start + 0.25, 0.35)));
+        for (c, name, color) in names {
+            let s = p.layout_no_wrap(name.to_owned(), medium(13.0), color).size();
+            let around = [vec2(11.0, -s.y / 2.0), vec2(-11.0 - s.x, -s.y / 2.0), vec2(-s.x / 2.0, 8.0), vec2(-s.x / 2.0, -9.0 - s.y)];
+            if rect.contains(c) {
+                write(&ink, rect, &mut busy, c, &around, name, medium(13.0), color);
+            }
+        }
+        if on.names {
+            let mut zones: Vec<&Place> = map.places.iter().filter(|q| q.kind == Kind::Name).collect();
+            zones.sort_by(|a, b| b.size.total_cmp(&a.size));
+            for q in zones {
+                let font = FontId::proportional((q.size * 0.14).clamp(11.5, 15.0));
+                let s = p.layout_no_wrap(q.name.clone(), font.clone(), TEXT).size();
+                write(&ink, rect, &mut busy, to(q.x, q.z), &[-s / 2.0], &q.name, font, TEXT.gamma_multiply(0.82));
+            }
+        }
+
+        let pointer = r.hover_pos();
         let hot = pointer.and_then(|m| pins.iter().rev().find(|(_, c)| c.distance(m) < radius + 2.0)).map(|p| p.0);
-        for (n, c) in &pins {
-            badge(&p, *c, n + 1, now.stops[*n].ready, if hot.or(self.hover) == Some(*n) { radius + 3.0 } else { radius });
+        for (i, (n, c)) in pins.iter().enumerate() {
+            let near = flip(&ctx, r.id.with(("marca", n)), hot.or(self.hover) == Some(*n), 0.12);
+            badge(&p, *c, n + 1, now.stops[*n].ready, (radius + 4.0 * near) * jump(i));
         }
         if let Some(n) = hot {
             let s = &now.stops[n];
@@ -193,8 +282,54 @@ impl State {
                     ui.label(RichText::new("Te falta algo de lo que hay que llevar").color(AMBER));
                 }
             });
+        } else if let Some(m) = pointer {
+            // Dos salidas pueden compartir sitio: se cuentan todas.
+            let mut under: Vec<&(Pos2, Tip)> = tips.iter().filter(|(c, _)| c.distance(m) < 12.0).collect();
+            under.truncate(4);
+            if !under.is_empty() {
+                r.on_hover_ui_at_pointer(|ui| {
+                    ui.set_max_width(320.0);
+                    for (i, (_, t)) in under.into_iter().enumerate() {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        t.show(ui, cx);
+                    }
+                });
+            }
         }
         hot
+    }
+
+    /// Filtros, planta y zoom, encima del plano. Devuelve cuánto acercar.
+    fn toolbar(&mut self, ui: &mut Ui, cx: &mut Ctx, plan: &Plan, rect: Rect) -> Option<f32> {
+        let mut zoom = None;
+        let mut c = ui.new_child(UiBuilder::new().max_rect(rect.with_max_y(rect.top() + 30.0)).id_salt("barra").layout(Layout::right_to_left(Align::Center)));
+        let ui = &mut c;
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().interact_size.y = 28.0;
+        ui.spacing_mut().button_padding = vec2(11.0, 3.0);
+        let r = ui.button("Filtros");
+        Popup::from_toggle_button_response(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).width(270.0)
+            .frame(Frame::popup(ui.style()).fill(PANEL).stroke(Stroke::new(1.0, EDGE)).inner_margin(Margin::same(14)))
+            .show(|ui| layers(ui, cx));
+        for (sign, name, k) in [("+", "Acercar", 1.5), ("−", "Alejar", 1.0 / 1.5)] {
+            let r = ui.add_enabled(if k > 1.0 { self.zoom < 8.0 } else { self.zoom > 1.0 }, Button::new(sign).min_size(vec2(30.0, 28.0)));
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+            if r.on_hover_text(name).clicked() {
+                zoom = Some(k);
+            }
+        }
+        if !plan.floors.is_empty() {
+            let base = "Planta principal";
+            let name = |i: usize| i.checked_sub(1).and_then(|i| plan.floors.get(i)).map_or(base, |f| &f.0);
+            ComboBox::from_id_salt("planta").width(140.0).height(420.0).selected_text(name(self.floor)).show_ui(ui, |ui| {
+                for i in 0..=plan.floors.len() {
+                    ui.selectable_value(&mut self.floor, i, name(i));
+                }
+            });
+        }
+        zoom
     }
 
     /// Misiones del mapa. Devuelve la que está bajo el ratón.
@@ -233,13 +368,18 @@ impl State {
 /// Los mapas, con cuántas misiones tienes en cada uno.
 fn maps(ui: &mut Ui, cx: &mut Ctx, all: &[(&MapInfo, Raid)], at: usize) {
     ui.spacing_mut().item_spacing.y = 1.0;
+    // El fondo del mapa elegido se desliza por la lista.
+    let (pill, top) = (ui.painter().add(Shape::Noop), ui.cursor().top());
     for (i, (m, r)) in all.iter().enumerate() {
         let (on, n) = (i == at, r.stops.len());
         let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
         r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &m.name));
-        if on || r.hovered() {
-            ui.painter().rect_filled(rect, 5.0, if on { HOVER } else { PANEL });
+        if on {
+            let y = glide(ui.ctx(), Id::unique("mapa elegido"), rect.top() - top, 0.22);
+            ui.painter().set(pill, Shape::rect_filled(rect.translate(vec2(0.0, top + y - rect.top())), 5.0, HOVER));
         }
+        let over = flip(ui.ctx(), r.id.with("encima"), r.hovered() && !on, 0.12);
+        ui.painter().rect_filled(rect, 5.0, PANEL.gamma_multiply(over));
         focus(ui, rect, &r, 5.0);
         let color = if on { TEXT } else if n > 0 { MUTED } else { EDGE };
         let font = if on { medium(15.5) } else { FontId::proportional(15.5) };
@@ -296,21 +436,186 @@ fn kit(ui: &mut Ui, cx: &mut Ctx, now: &Raid) {
     });
 }
 
+/// Alto de la barra que va sobre el plano.
+const BAR: f32 = 38.0;
+
+/// Parte del plano que se ve sin zoom, de 0 a 1, ampliada hasta las salidas de fuera.
+fn extent(plan: &Plan, map: &MapInfo) -> Rect {
+    let mut out = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let limit = out.expand(0.12);
+    let transits = map.places.iter().filter(|p| p.kind == Kind::Transit).map(|p| (p.x, p.z));
+    for (x, z) in map.exits.iter().map(|e| (e.x, e.z)).chain(transits) {
+        let (u, v) = plan.place(x, z);
+        if limit.contains(pos2(u, v)) {
+            out.extend_with(pos2(u, v));
+        }
+    }
+    let grow = |edge: f32, base: f32| if (edge - base).abs() > 0.0 { 0.02 } else { 0.0 };
+    out.min -= vec2(grow(out.min.x, 0.0), grow(out.min.y, 0.0));
+    out.max += vec2(grow(out.max.x, 1.0), grow(out.max.y, 1.0));
+    out
+}
+
+fn side(e: &Exit) -> &'static str {
+    match (e.pmc, e.scav) {
+        (true, true) => "Salida para PMC y Scav",
+        (false, true) => "Salida para Scav",
+        _ => "Salida para PMC",
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Sign {
+    /// `open`: no pide nada para salir.
+    Exit { scav: bool, open: bool },
+    Transit,
+    Lock,
+    Switch,
+    Boss,
+}
+
+impl Sign {
+    /// `k`: tamaño; 1 es el normal.
+    fn draw(self, p: &Painter, c: Pos2, k: f32) {
+        if k < 0.1 {
+            return;
+        }
+        let v = |x: f32, y: f32| c + vec2(x, y) * k;
+        match self {
+            Self::Exit { scav, open } => {
+                let color = if scav { MUTED } else { ICE };
+                let shape = if scav { vec![v(0.0, -6.5), v(6.5, 0.0), v(0.0, 6.5), v(-6.5, 0.0)] } else { vec![v(0.0, -7.0), v(7.0, 5.5), v(-7.0, 5.5)] };
+                p.add(Shape::convex_polygon(shape.clone(), DEEP, Stroke::new(4.0, DEEP)));
+                p.add(Shape::convex_polygon(shape, if open { color } else { DEEP }, Stroke::new(1.8, color)));
+            }
+            Self::Transit => {
+                p.circle(c, 8.0 * k, BLUE, Stroke::new(1.5, DEEP));
+                for x in [-3.6, 0.4] {
+                    p.line(vec![v(x, -3.6), v(x + 3.2, 0.0), v(x, 3.6)], Stroke::new(1.8, DEEP));
+                }
+            }
+            Self::Lock => {
+                p.circle(c, 8.5 * k, DEEP, Stroke::new(1.2, BLUE));
+                mark(p, c, 9.0 * k, Mark::Key);
+            }
+            Self::Switch => {
+                p.rect(Rect::from_center_size(c, Vec2::splat(14.0 * k)), 3.0, DEEP, Stroke::new(1.2, TEXT), StrokeKind::Inside);
+                p.line_segment([v(0.0, 3.0), v(3.2, -3.2)], Stroke::new(1.8, TEXT));
+                p.circle_filled(v(3.2, -3.2), 1.9, TEXT);
+                p.line_segment([v(-3.0, 3.4), v(3.0, 3.4)], Stroke::new(1.6, TEXT));
+            }
+            Self::Boss => {
+                p.circle(c, 9.0 * k, DEEP, Stroke::new(1.2, RED));
+                // Una corona.
+                p.rect_filled(Rect::from_min_max(v(-4.6, 1.4), v(4.6, 4.0)), 0.0, RED);
+                for x in [-3.2, 0.0, 3.2] {
+                    p.add(Shape::convex_polygon(vec![v(x, -4.4), v(x + 1.7, 1.8), v(x - 1.7, 1.8)], RED, Stroke::NONE));
+                }
+            }
+        }
+    }
+}
+
+/// Lo que se cuenta de una marca al pasar el ratón.
+struct Tip<'a> {
+    sign: Sign,
+    title: &'a str,
+    about: String,
+    needs: &'a [Text],
+    item: Option<&'a str>,
+}
+
+impl Tip<'_> {
+    fn show(&self, ui: &mut Ui, cx: &mut Ctx) {
+        ui.label(head(self.title, 17.0));
+        ui.label(muted(&self.about));
+        for n in self.needs {
+            ui.label(n.get(cx.p.lang));
+        }
+        if let Some(i) = self.item.and_then(|i| cx.cat.items.get(i)) {
+            ui.horizontal(|ui| {
+                icon(ui, cx.imgs, &i.icon, 34.0);
+                ui.label(muted(&i.name.en));
+            });
+        }
+    }
+}
+
+/// Escribe un nombre junto a su marca si hay hueco, con borde oscuro para que se lea.
+#[expect(clippy::too_many_arguments, reason = "solo la usa el plano")]
+fn write(p: &Painter, rect: Rect, busy: &mut Vec<Rect>, c: Pos2, around: &[Vec2], text: &str, font: FontId, color: Color32) {
+    let g = p.layout_no_wrap(text.to_owned(), font, color);
+    let free = around.iter().map(|d| Rect::from_min_size(c + *d, g.size()))
+        .find(|b| rect.shrink(2.0).contains_rect(*b) && !busy.iter().any(|o| o.intersects(*b)));
+    if let Some(b) = free {
+        for d in [vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0), vec2(0.0, 1.5), vec2(0.0, -1.5)] {
+            p.galley_with_override_text_color(b.min + d, g.clone(), DEEP);
+        }
+        p.galley(b.min, g, color);
+        busy.push(b);
+    }
+}
+
+/// Qué se señala en el plano; sirve también de leyenda.
+fn layers(ui: &mut Ui, cx: &mut Ctx) {
+    let mut on = cx.p.map_layers;
+    ui.spacing_mut().item_spacing.y = 5.0;
+    ui.label(head("Ver en el plano", 17.0));
+    let open = |scav| Some(Sign::Exit { scav, open: true });
+    for (value, name, sign, help) in [
+        (&mut on.goals, "Mis objetivos", None, "Con las cerraduras que piden tus misiones"),
+        (&mut on.pmc, "Salidas de PMC", open(false), "Pasa el ratón por una para ver qué pide"),
+        (&mut on.scav, "Salidas de Scav", open(true), "Pasa el ratón por una para ver qué pide"),
+        (&mut on.transits, "Pasos a otros mapas", Some(Sign::Transit), "Disponibles desde el minuto 1 de la raid"),
+        (&mut on.names, "Nombres de las zonas", None, "Al acercar el plano salen más"),
+        (&mut on.locks, "Todas las cerraduras", Some(Sign::Lock), "Pasa el ratón para ver qué llave abre cada una"),
+        (&mut on.switches, "Palancas y botones", Some(Sign::Switch), "Para abrir salidas o dar la luz"),
+        (&mut on.bosses, "Jefes", Some(Sign::Boss), "Dónde aparecen y con qué probabilidad"),
+    ] {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(22.0, 26.0), Sense::hover());
+            match sign {
+                Some(s) => s.draw(ui.painter(), rect.center(), 1.0),
+                None if name == "Mis objetivos" => badge(ui.painter(), rect.center(), 1, true, 9.0),
+                None => { ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Aa", medium(13.0), TEXT); }
+            }
+            toggle(ui, value, name).on_hover_text(help);
+        });
+    }
+    ui.horizontal(|ui| {
+        for scav in [false, true] {
+            let (rect, _) = ui.allocate_exact_size(vec2(if scav { 14.0 } else { 22.0 }, 20.0), Sense::hover());
+            Sign::Exit { scav, open: false }.draw(ui.painter(), rect.center(), 1.0);
+        }
+        ui.label(RichText::new("Hueca: pide algo para salir").color(MUTED));
+    });
+    if ui.add_enabled(on != MapLayers::default(), Button::new("Volver a lo habitual")).clicked() {
+        on = MapLayers::default();
+    }
+    if on != cx.p.map_layers {
+        cx.out.push(Action::Layers(on));
+    }
+}
+
 /// Las extracciones, cuando no hay plano en el que señalarlas.
-fn exits(ui: &mut Ui, map: &MapInfo) {
+fn exits(ui: &mut Ui, cx: &mut Ctx, map: &MapInfo) {
     if map.exits.is_empty() {
         return;
     }
     title(ui, "Extracciones");
     ScrollArea::vertical().id_salt("extracciones").auto_shrink(false).show(ui, |ui| {
         for e in &map.exits {
-            ui.label(&e.name.en);
+            Tip { sign: Sign::Lock, title: &e.name.en, about: side(e).into(), needs: &e.needs, item: e.item.as_deref() }.show(ui, cx);
+            ui.add_space(12.0);
         }
     });
 }
 
 /// Número de una misión: relleno si está lista, solo el borde si falta algo.
 fn badge(p: &Painter, c: Pos2, n: usize, ready: bool, r: f32) {
+    if r < 1.0 {
+        return;
+    }
     let rect = Rect::from_center_size(c, Vec2::splat(r * 2.0));
     let (fill, line, ink) = if ready { (ACCENT, DEEP, INK) } else { (DEEP, AMBER, AMBER) };
     p.rect(rect, 4.0, fill, Stroke::new(1.8, line), StrokeKind::Inside);
@@ -377,11 +682,11 @@ impl Card {
         let r = ui.interact(rect, base, Sense::click());
         r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
         let over = ui.rect_contains_pointer(rect);
-        if lit || over {
-            ui.painter().rect_filled(rect, 5.0, PANEL);
-        } else {
+        let near = flip(ui.ctx(), base.with("encima"), lit || over, 0.12);
+        if near < 1.0 {
             rule(ui, rect);
         }
+        ui.painter().rect_filled(rect, 5.0, PANEL.gamma_multiply(near));
         focus(ui, rect, &r, 5.0);
 
         let inner = rect.shrink2(vec2(6.0, PAD));

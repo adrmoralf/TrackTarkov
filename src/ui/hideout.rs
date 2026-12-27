@@ -6,6 +6,8 @@ use eframe::egui::*;
 #[derive(Default)]
 pub struct State {
     selected: usize,
+    /// Módulo de la ficha y cuándo se ha abierto.
+    shown: (usize, f64),
 }
 
 /// Fondo del pasillo.
@@ -68,6 +70,12 @@ impl State {
         let w = (ui.available_width() * 0.36).clamp(370.0, 580.0);
         Panel::right("modulo").exact_size(w).resizable(false).show_separator_line(false).frame(panel(BG, 0).inner_margin(Margin { left: 0, right: 14, top: 14, bottom: 0 })).show(ui, |ui| {
             let Some(s) = cx.cat.stations.get(self.selected) else { return };
+            if self.shown.0 != self.selected {
+                self.shown = (self.selected, clock(ui.ctx()));
+            }
+            let t = ease(since(ui.ctx(), self.shown.1, 0.22));
+            ui.multiply_opacity(t);
+            ui.add_space(14.0 * (1.0 - t));
             ScrollArea::vertical().id_salt(&s.id).auto_shrink(false).show(ui, |ui| detail(ui, cx, self.selected, s));
         });
         CentralPanel::default().frame(panel(BG, 0).inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 12 })).show(ui, |ui| self.map(ui, cx));
@@ -129,7 +137,10 @@ impl State {
             self.selected = i;
         }
         let p = ui.painter().clone();
-        let fill = if on || r.hovered() { HOVER } else if have > 0 { PANEL } else { DEEP };
+        let over = flip(ui.ctx(), r.id.with("encima"), on || r.hovered(), 0.12);
+        let fill = if have > 0 { PANEL } else { DEEP }.lerp_to_gamma(HOVER, over);
+        // Al subir de nivel se llenan los puntos y sale una onda.
+        let lv = glide(ui.ctx(), r.id.with("nivel"), f32::from(have), 0.6);
         match kind {
             Kind::Open => {
                 p.rect_filled(hit, 4.0, fill);
@@ -189,10 +200,12 @@ impl State {
         };
         for n in 0..s.max() {
             let c = pips + vec2((f32::from(n) + 0.5) * step, 0.0);
-            if n < have {
-                p.circle_filled(c, step * 0.36, GREEN);
-            } else {
+            let full = (lv - f32::from(n)).clamp(0.0, 1.0);
+            if full < 1.0 {
                 p.circle_stroke(c, step * 0.31, Stroke::new(1.3, EDGE));
+            }
+            if full > 0.0 {
+                p.circle_filled(c, step * 0.36 * pop(full).max(0.1), GREEN);
             }
         }
         if kind == Kind::Range {
@@ -203,6 +216,10 @@ impl State {
                 p.circle_stroke(pos2(end, y), 6.0, Stroke::new(1.2, EDGE));
                 p.circle_filled(pos2(end, y), 2.0, EDGE);
             }
+        }
+        if lv < f32::from(have) {
+            let t = 1.0 - (f32::from(have) - lv).min(1.0);
+            p.rect_stroke(hit.expand(10.0 * t), 3.0, Stroke::new(3.0, GREEN.gamma_multiply(1.0 - t)), StrokeKind::Middle);
         }
         if can_build(cx, s) {
             arrow(&p, hit.right_top() + vec2(-14.0, 14.0));

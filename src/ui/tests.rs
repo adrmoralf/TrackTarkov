@@ -56,6 +56,41 @@ fn find(h: &H, title: &str) -> usize {
     h.state().cat.tasks.iter().position(|t| t.wiki_title == title).unwrap_or_else(|| panic!("no está {title}"))
 }
 
+/// Fotogramas sueltos de una animación, a 60 por segundo.
+#[test]
+#[ignore = "usa la GPU y los datos ya descargados"]
+fn motion() {
+    assert!(std::env::var_os("TRACKTARKOV_DIR").is_some(), "define TRACKTARKOV_DIR para no tocar el progreso real");
+    let mut h = Harness::builder().with_size([1440.0, 900.0]).with_step_dt(1.0 / 60.0).wgpu().build_eframe(|cc| App::new(&cc.egui_ctx));
+    h.input_mut().max_texture_side = Some(8192);
+    until(&mut h, "sincronización", |a| a.job.is_none());
+    h.state_mut().p = Progress { setup_done: true, season: 1, level: 16, raid_map: "Customs".into(), ..Default::default() };
+    h.state_mut().setup = None;
+    h.state_mut().d = Derived::new(&h.state().cat, &h.state().p);
+    h.run_steps(90);
+    until(&mut h, "imágenes", |a| !a.imgs.loading());
+    let dir = store::dir().join("animaciones");
+    std::fs::create_dir_all(&dir).unwrap();
+    let film = |h: &mut H, name: &str| {
+        for k in 0..6 {
+            h.run_steps(4);
+            h.render().unwrap().save(dir.join(format!("{name}-{k}.png"))).unwrap();
+        }
+        h.run_steps(60);
+    };
+    h.state_mut().tab = Tab::Hideout;
+    film(&mut h, "pestaña");
+    h.state_mut().tab = Tab::Raid;
+    h.run_steps(60);
+    h.state_mut().apply(vec![Action::Map("Interchange".into())], &egui::Context::default());
+    h.run_steps(1);
+    until(&mut h, "plano", |a| !a.imgs.loading());
+    film(&mut h, "mapa");
+    // En reposo no se redibuja: no le quita nada al juego.
+    h.run_steps(120);
+    assert!(!h.ctx.requested_repaint_last_pass(), "algo sigue animándose: {:?}", h.ctx.repaint_causes());
+}
+
 /// La pantalla de la próxima raid con un personaje a media temporada.
 fn raid_tour(h: &mut H) {
     let start = h.state().p.clone();
@@ -78,7 +113,48 @@ fn raid_tour(h: &mut H) {
         let plan = h.state().cat.atlas.iter().find(|m| m.name == name).unwrap().plan.clone();
         assert!(plan.is_none_or(|p| h.state().imgs.is_ready(&p.key)), "falta el plano de {name}");
     }
-    h.state_mut().apply(vec![Action::Map("Customs".into())], &egui::Context::default());
+    // Las salidas son las de la wiki y todas caben en el plano sin acercarlo.
+    let atlas = h.state().cat.atlas.clone();
+    let of = |name: &str| atlas.iter().find(|m| m.name == name).unwrap();
+    let has = |map: &str, exit: &str| of(map).exits.iter().any(|e| e.name.en == exit);
+    assert!(!has("Ground Zero", "Scav Bunker") && !has("Ground Zero", "Pinewood Basement (Co-Op)") && !has("Customs", "UN Dorms V-Ex"));
+    assert!(has("Customs", "Dorms V-Ex") && has("Lighthouse", "Road to Reserve V-Ex") && has("Woods", "RUAF Gate"));
+    for m in &atlas {
+        let Some(plan) = &m.plan else { continue };
+        for e in &m.exits {
+            let (u, v) = plan.place(e.x, e.z);
+            assert!((-0.12..1.12).contains(&u) && (-0.12..1.12).contains(&v), "{} queda fuera de {}: {u} {v}", e.name.en, m.name);
+        }
+    }
+
+    // Con todo a la vista, en los mapas con más marcas y en los que van en losas.
+    let all = MapLayers { goals: true, pmc: true, scav: true, transits: true, names: true, locks: true, switches: true, bosses: true };
+    h.state_mut().apply(vec![Action::Layers(all)], &egui::Context::default());
+    assert_eq!(saved().map_layers, all);
+    for (name, n) in [("Reserve", "k"), ("Interchange", "l"), ("The Lab", "m"), ("The Labyrinth", "n"), ("Icebreaker", "o"), ("Ground Zero", "p"), ("Lighthouse", "q"), ("Terminal", "r"), ("End of the Line", "s")] {
+        h.state_mut().apply(vec![Action::Map(name.into())], &egui::Context::default());
+        shot(h, &format!("raid-{n}"));
+        let plan = of(name).plan.clone();
+        assert!(plan.is_none_or(|p| h.state().imgs.is_ready(&p.key)), "falta el plano de {name}");
+    }
+    h.state_mut().apply(vec![Action::Layers(MapLayers::default()), Action::Map("Customs".into())], &egui::Context::default());
+    h.run_steps(4);
+    click(h, "Filtros");
+    shot(h, "raid-t-filtros");
+    h.get_by_role_and_label(accesskit::Role::CheckBox, "Salidas de Scav").click();
+    h.run_steps(5);
+    assert!(saved().map_layers.scav);
+    h.get_by_role_and_label(accesskit::Role::CheckBox, "Salidas de Scav").click();
+    h.run_steps(5);
+    click(h, "Filtros");
+    h.get_by_role(accesskit::Role::ComboBox).click();
+    h.run_steps(5);
+    h.get_by_label("Sótano").click();
+    shot(h, "raid-u-sotano");
+    click(h, "Acercar");
+    click(h, "Acercar");
+    shot(h, "raid-v-cerca");
+    h.state_mut().raid = Default::default();
     h.run_steps(4);
 
     // Marcar lo hecho en el mapa deja la misión lista para entregar, y se puede deshacer.
@@ -120,6 +196,7 @@ fn tour() {
     assert!(std::env::var_os("TRACKTARKOV_DIR").is_some(), "define TRACKTARKOV_DIR para no tocar el progreso real");
     let _ = std::fs::remove_file(store::dir().join("progreso.json"));
     let mut h = Harness::builder().with_size([1440.0, 900.0]).wgpu().build_eframe(|cc| App::new(&cc.egui_ctx));
+    h.input_mut().max_texture_side = Some(8192);
     until(&mut h, "sincronización", |a| a.job.is_none());
     assert_eq!(h.state().error, None);
 
@@ -211,6 +288,36 @@ fn tour() {
     shot(&mut h, "10-hideout-normal");
     h.state_mut().tab = Tab::News;
     shot(&mut h, "11-novedades");
+
+    // Los iconos de arriba: nivel, idioma y versión.
+    let level = h.state().p.level;
+    let name = format!("Nivel {level}. Pulsa para cambiarlo");
+    click(&mut h, &name);
+    shot(&mut h, "13-nivel");
+    h.get_by_role_and_label(accesskit::Role::Button, "+").click();
+    h.run_steps(5);
+    assert_eq!(saved().level, level + 1);
+    click(&mut h, &format!("Nivel {}. Pulsa para cambiarlo", level + 1));
+    let was = h.state().p.lang;
+    let name = if was == Lang::Es { "Explicaciones en español. Pulsa para verlas en inglés" } else { "Explicaciones en inglés. Pulsa para verlas en español" };
+    click(&mut h, name);
+    assert!(saved().lang != was);
+    h.state_mut().version.found(crate::update::Release::sample());
+    shot(&mut h, "14-version");
+    click(&mut h, "Hay una versión nueva del programa");
+    shot(&mut h, "14-version-menu");
+    click(&mut h, "Hay una versión nueva del programa");
+    click(&mut h, "Ahora no");
+    assert!(h.query_by_label("Ahora no").is_none());
+
+    // Sin animaciones todo se ve igual, pero de golpe.
+    h.state_mut().p.still = true;
+    h.state_mut().tab = Tab::Raid;
+    h.run_steps(2);
+    assert!(still(&h.ctx));
+    shot(&mut h, "15-sin-animaciones");
+    h.state_mut().p.still = false;
+    h.run_steps(2);
     click(&mut h, "Personaje");
     shot(&mut h, "12-editar-personaje");
 

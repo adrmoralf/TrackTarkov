@@ -10,7 +10,8 @@ pub type Res<T> = Result<T, String>;
 pub fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(90)))
-        .user_agent("TrackTarkov/0.1")
+        .user_agent(concat!("TrackTarkov/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
         .http_status_as_error(false)
         .build()
         .into()
@@ -63,11 +64,37 @@ pub fn plans_dir() -> std::path::PathBuf {
     store::cache().join("planos")
 }
 
+enum Art {
+    Svg(String),
+    /// Imagen partida en losas: dirección, escala y margen de cada eje y lado de la losa.
+    Tiles { url: String, scale: [f32; 4], side: f32 },
+}
+
 struct PlanSource {
     slug: String,
-    url: String,
+    art: Art,
     rotation: f32,
     bounds: [(f32, f32); 2],
+    floors: Vec<(String, String)>,
+    names: Vec<Place>,
+}
+
+/// Nivel de detalle de las losas: 8 por 8 cubren el plano entero.
+pub const TILE_ZOOM: u32 = 3;
+
+fn floor_name(en: &str) -> String {
+    let rest = |n: &str| en.strip_suffix(n).map(str::trim);
+    if let Some(n) = ["nd Floor", "rd Floor", "th Floor"].iter().find_map(|e| rest(e)) {
+        return format!("{n}.ª planta");
+    }
+    match en {
+        "Underground" | "Technical" => "Sótano".into(),
+        "Garage" => "Garaje".into(),
+        "Tunnels" => "Túneles".into(),
+        "Bunkers" => "Búnkeres".into(),
+        "Second Level" => "2.ª planta".into(),
+        _ => en.into(),
+    }
 }
 
 fn plan_sources() -> Vec<PlanSource> {
@@ -75,11 +102,28 @@ fn plan_sources() -> Vec<PlanSource> {
     let all: Value = serde_json::from_slice(&bytes).unwrap_or_default();
     let corner = |v: &Value| Some((v[0].as_f64()? as f32, v[1].as_f64()? as f32));
     all.as_array().into_iter().flatten().filter_map(|g| {
-        let m = arr(g, "maps").iter().find(|m| m["projection"] == "interactive" && m["svgPath"].is_string())?;
-        let b = if m["svgBounds"].is_array() { &m["svgBounds"] } else { &m["bounds"] };
+        let m = arr(g, "maps").iter().find(|m| m["projection"] == "interactive" && (m["svgPath"].is_string() || m["tilePath"].is_string()))?;
+        let svg = m["svgPath"].is_string();
+        let b = if svg && m["svgBounds"].is_array() { &m["svgBounds"] } else { &m["bounds"] };
+        let art = if svg {
+            Art::Svg(s(m, "svgPath"))
+        } else {
+            let k = |i: usize| m["transform"][i].as_f64().map(|n| n as f32);
+            Art::Tiles { url: s(m, "tilePath"), scale: [k(0)?, k(1)?, k(2)?, k(3)?], side: m["tileSize"].as_f64().unwrap_or(256.0) as f32 }
+        };
+        // "First_Floor" ya se ve en la planta principal.
+        let layer = if svg { "svgLayer" } else { "tilePath" };
+        let floors = arr(m, "layers").iter().map(|l| (floor_name(&s(l, "name")), s(l, layer)))
+            .filter(|(_, l)| !l.is_empty() && l != "First_Floor").collect();
+        let names = arr(m, "labels").iter().filter_map(|l| {
+            let (x, z) = corner(&l["position"])?;
+            Some(Place { name: s(l, "text"), x, z, size: l["size"].as_f64().unwrap_or(100.0) as f32, ..Default::default() })
+        }).collect();
+        // El nombre se usa como archivo: nada que pueda salirse de la carpeta.
+        let slug = Some(s(g, "normalizedName")).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))?;
         Some(PlanSource {
-            slug: s(g, "normalizedName"),
-            url: s(m, "svgPath"),
+            slug,
+            art, floors, names,
             rotation: m["coordinateRotation"].as_f64().unwrap_or(0.0) as f32,
             bounds: [corner(&b[0])?, corner(&b[1])?],
         })
@@ -115,8 +159,11 @@ pub fn download_plans(agent: &ureq::Agent) -> Res<()> {
     mirror(agent, PLANS, &dir.join("indice.json")).map_err(fail)?;
     let all = plan_sources();
     let results: Vec<Res<()>> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = all.iter()
-            .map(|p| scope.spawn(|| mirror(agent, &p.url, &dir.join(format!("{}.svg", p.slug))))).collect();
+        let dir = &dir;
+        let jobs: Vec<_> = all.iter().filter_map(|p| match &p.art {
+            Art::Svg(url) => Some(scope.spawn(move || mirror(agent, url, &dir.join(format!("{}.svg", p.slug))))),
+            Art::Tiles { .. } => None,
+        }).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("fallo interno".into()))).collect()
     });
     results.into_iter().collect::<Res<()>>().map_err(fail)
@@ -173,10 +220,20 @@ struct RawMap {
     players: Option<String>,
     #[serde(default)]
     extracts: Vec<Value>,
+    #[serde(default)]
+    transits: Vec<Value>,
+    #[serde(default)]
+    locks: Vec<Value>,
+    #[serde(default)]
+    switches: Vec<Value>,
+    #[serde(default)]
+    bosses: Vec<Value>,
 }
 #[derive(Deserialize)]
 struct RawMaps {
     maps: HashMap<String, RawMap>,
+    #[serde(default)]
+    mobs: HashMap<String, Value>,
 }
 
 /// Resultado de leer tarkov.dev, más el índice de nombres para casar con la wiki.
@@ -196,6 +253,9 @@ impl Built {
         }
         for l in c.stations.iter().flat_map(|s| &s.levels) {
             used.extend(l.items.iter().map(|r| r.item.as_str()));
+        }
+        for m in &c.atlas {
+            used.extend(m.exits.iter().filter_map(|e| e.item.as_deref()).chain(m.places.iter().filter_map(|p| p.item.as_deref())));
         }
         let items: BTreeMap<_, _> =
             self.all_items.into_iter().filter(|(id, _)| used.contains(id.as_str())).collect();
@@ -236,6 +296,72 @@ fn spots(o: &Value, maps: &HashMap<&str, String>) -> Vec<Spot> {
     out
 }
 
+fn build_plan(p: &PlanSource) -> Option<Plan> {
+    let mut plan = Plan::new(String::new(), p.rotation, p.bounds[0], p.bounds[1]);
+    plan.floors = p.floors.clone();
+    match &p.art {
+        Art::Svg(_) => {
+            let svg = fs::read(plans_dir().join(format!("{}.svg", p.slug))).ok()?;
+            plan.key = format!("{PLAN}{}:{}", p.slug, store::hash(&String::from_utf8_lossy(&svg)));
+        }
+        Art::Tiles { url, scale: [a, b, c, d], side } => {
+            // Solo las losas que tocan el plano, y sus límites exactos en el juego.
+            let (step, all) = (side / 2f32.powi(TILE_ZOOM as i32), 2f32.powi(TILE_ZOOM as i32));
+            let span = |lo: f32, hi: f32, k: f32, m: f32| {
+                let (from, to) = (((lo * k + m) / step).floor().clamp(0.0, all), ((hi * k + m) / step).ceil().clamp(0.0, all));
+                (from, to, (from * step - m) / k, (to * step - m) / k)
+            };
+            let (x0, x1, left, right) = span(plan.min.0, plan.max.0, *a, *b);
+            let (y0, y1, top, bottom) = span(plan.min.1, plan.max.1, *c, *d);
+            (plan.min, plan.max) = ((left, top), (right, bottom));
+            plan.key = format!("{TILES}{x0},{y0},{x1},{y1}:{url}");
+        }
+    }
+    Some(plan)
+}
+
+/// Traslados, cerraduras, palancas y jefes de un mapa.
+fn places(m: &RawMap, tr: &Tr, mobs: &HashMap<String, Value>, maps: &HashMap<&str, String>) -> Vec<Place> {
+    let mut out: Vec<Place> = Vec::new();
+    let mut add = |kind, name: String, (x, z): (f32, f32), item, size| {
+        let near = |p: &Place| p.kind == kind && p.name == name && (p.x - x).hypot(p.z - z) < 6.0;
+        if !name.is_empty() && !out.iter().any(near) {
+            out.push(Place { kind, name, x, z, item, size, needs: Vec::new() });
+        }
+    };
+    for v in &m.transits {
+        if let (Some(to), Some(at)) = (v["map"].as_str().and_then(|m| maps.get(m)), point(&v["position"])) {
+            add(Kind::Transit, format!("Transit to {to}"), at, None, 0.0);
+        }
+    }
+    for v in &m.locks {
+        if let (Some(key), Some(at)) = (v["key"].as_str(), point(&v["position"])) {
+            add(Kind::Lock, key.to_owned(), at, Some(key.to_owned()), 0.0);
+        }
+    }
+    for v in &m.switches {
+        if let Some(at) = point(&v["position"]) {
+            add(Kind::Switch, tr.get(&s(v, "name")).en, at, None, 0.0);
+        }
+    }
+    for v in &m.bosses {
+        let id = s(v, "mob");
+        let name = tr.get(mobs.get(&id).and_then(|b| b["name"].as_str()).unwrap_or(&id)).en;
+        let name = name.strip_prefix("boss").unwrap_or(&name).to_owned();
+        for l in arr(v, "spawnLocations") {
+            let at: Vec<(f32, f32)> = arr(l, "positions").iter().filter_map(point).collect();
+            let n = at.len().max(1) as f32;
+            let mid = at.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0 / n, a.1 + p.1 / n));
+            let chance = v["spawnChance"].as_f64().unwrap_or(0.0) * l["chance"].as_f64().unwrap_or(1.0);
+            // El punto de aparición más centrado, no un sitio cualquiera entre ellos.
+            if let Some(p) = at.into_iter().min_by(|a, b| (a.0 - mid.0).hypot(a.1 - mid.1).total_cmp(&(b.0 - mid.0).hypot(b.1 - mid.1))) {
+                add(Kind::Boss, name.clone(), p, None, chance as f32);
+            }
+        }
+    }
+    out
+}
+
 /// Variantes del mismo mapa ("night-factory", "ground-zero-21") al mapa base.
 fn base_map(slug: &str, all: &HashSet<&str>) -> String {
     all.iter()
@@ -269,7 +395,7 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
     let (mt, it) = (Tr::load("maps")?, Tr::load("items")?);
     let traders_raw: BTreeMap<String, Value> = read("traders")?;
     let hideout: BTreeMap<String, Value> = read("hideout")?;
-    let maps_raw = read::<RawMaps>("maps")?.maps;
+    let RawMaps { maps: maps_raw, mobs } = read("maps")?;
 
     let slugs: HashSet<&str> = maps_raw.values().map(|m| m.normalized_name.as_str()).collect();
     let by_slug: HashMap<&str, String> =
@@ -426,22 +552,30 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
     let plans = plan_sources();
     let mut atlas: Vec<MapInfo> = maps_raw.values().filter(|m| base_map(&m.normalized_name, &slugs) == m.normalized_name).map(|m| {
         let mut exits: Vec<Exit> = Vec::new();
-        for e in m.extracts.iter().filter(|e| e["faction"] == "pmc" || e["faction"] == "shared") {
+        for e in &m.extracts {
             let name = mt.get(e["name"].as_str().unwrap_or_default());
-            if let Some((x, z)) = point(&e["position"]) && !exits.iter().any(|e| e.name == name) {
-                exits.push(Exit { name, x, z });
+            let (pmc, scav) = (e["faction"] != "scav", e["faction"] == "scav" || e["faction"] == "shared");
+            let Some((x, z)) = point(&e["position"]) else { continue };
+            if let Some(old) = exits.iter_mut().find(|e| e.name == name) {
+                if pmc && !old.pmc {
+                    (old.x, old.z) = (x, z);
+                }
+                (old.pmc, old.scav) = (old.pmc || pmc, old.scav || scav);
+            } else {
+                let item = e["transferItem"]["item"].as_str().map(str::to_owned);
+                exits.push(Exit { name, x, z, pmc, scav, needs: Vec::new(), item });
             }
         }
-        let plan = plans.iter().find(|p| p.slug == m.normalized_name).and_then(|p| {
-            let svg = fs::read(plans_dir().join(format!("{}.svg", p.slug))).ok()?;
-            let key = format!("{}{}:{}", crate::images::PLAN, p.slug, store::hash(&String::from_utf8_lossy(&svg)));
-            Some(Plan::new(key, p.rotation, p.bounds[0], p.bounds[1]))
-        });
+        let source = plans.iter().find(|p| p.slug == m.normalized_name);
+        let mut places = places(m, &mt, &mobs, &map_name);
+        places.extend(source.iter().flat_map(|p| p.names.iter().cloned()));
+        let plan = source.and_then(build_plan);
         MapInfo {
             name: mt.get(&m.name).en,
             minutes: m.raid_duration.unwrap_or(0.0) as u32,
             players: m.players.clone().unwrap_or_default(),
             exits,
+            places,
             plan,
         }
     }).collect();
@@ -466,6 +600,19 @@ mod tests {
         assert_eq!(t("Decisions%2C_Decisions"), "Decisions, Decisions");
         assert_eq!(t("What%E2%80%99s_on_the_Flash_Drive%3F"), "What’s on the Flash Drive?");
         assert_eq!(t("100%"), "100%");
+    }
+
+    #[test]
+    fn tiles_cover_the_plan() {
+        // Datos reales de The Lab: el portón del hangar queda en el pasillo de la derecha.
+        let p = PlanSource {
+            slug: "the-lab".into(), rotation: 270.0, bounds: [(-80.0, -477.0), (-287.0, -193.0)], floors: vec![("Sótano".into(), "u/tec".into())], names: vec![],
+            art: Art::Tiles { url: "u/1".into(), scale: [0.575, 281.2, 0.575, 193.7], side: 175.0 },
+        };
+        let plan = build_plan(&p).unwrap();
+        assert_eq!((plan.key.as_str(), plan.image(1).as_str()), ("losas:0,1,8,7:u/1", "losas:0,1,8,7:u/tec"));
+        let (u, v) = plan.place(-170.0, -219.0);
+        assert!((u - 0.887).abs() < 0.005 && (v - 0.564).abs() < 0.005, "{u} {v}");
     }
 
     #[test]

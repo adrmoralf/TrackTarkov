@@ -1,7 +1,7 @@
 //! Colores, tipografía y piezas pequeñas compartidas.
 use crate::{images::Images, progress::Stock};
 use eframe::egui::*;
-use std::sync::Arc;
+use std::{f32::consts::PI, sync::Arc};
 
 pub const BG: Color32 = Color32::from_rgb(18, 26, 38);
 /// Barra superior, campos de texto y la franja de equipo.
@@ -106,6 +106,64 @@ pub fn fit(ctx: &Context) {
     }
 }
 
+/// El jugador ha quitado las animaciones.
+pub fn still(ctx: &Context) -> bool {
+    ctx.global_style().animation_time == 0.0
+}
+pub fn clock(ctx: &Context) -> f64 {
+    ctx.input(|i| i.time)
+}
+/// Avance de 0 a 1 de una animación que empezó en `from`. Todas acaban: en reposo, la
+/// ventana no se redibuja y no le quita nada al juego.
+pub fn since(ctx: &Context, from: f64, secs: f32) -> f32 {
+    if still(ctx) {
+        return 1.0;
+    }
+    let t = ((clock(ctx) - from) as f32 / secs).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    t
+}
+/// Rápido al empezar y suave al llegar.
+pub fn ease(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+/// Se pasa un poco del final y vuelve.
+pub fn pop(t: f32) -> f32 {
+    1.0 + 2.7 * (t - 1.0).powi(3) + 1.7 * (t - 1.0).powi(2)
+}
+/// De 0 a 1 mientras `on`, y de vuelta.
+pub fn flip(ctx: &Context, id: Id, on: bool, secs: f32) -> f32 {
+    if still(ctx) { f32::from(u8::from(on)) } else { ctx.animate_bool_with_time(id, on, secs) }
+}
+/// Un valor que va hasta `to` frenando al final. La primera vez ya está allí.
+pub fn glide(ctx: &Context, id: Id, to: f32, secs: f32) -> f32 {
+    let now = clock(ctx);
+    let (from, goal, at) = ctx.data(|d| d.get_temp::<(f32, f32, f64)>(id)).unwrap_or((to, to, now));
+    let here = if from == goal { goal } else { from + (goal - from) * ease(since(ctx, at, secs)) };
+    if goal != to {
+        ctx.data_mut(|d| d.insert_temp(id, (here, to, now)));
+        ctx.request_repaint();
+        return if still(ctx) { to } else { here };
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (from, goal, at)));
+    here
+}
+/// Acerca la vista a `goal` un poco en cada fotograma. Devuelve si ha llegado.
+pub fn chase(ctx: &Context, zoom: &mut f32, pan: &mut Vec2, goal: (f32, Vec2)) -> bool {
+    let k = if still(ctx) { 1.0 } else { 1.0 - (-14.0 * ctx.input(|i| i.stable_dt).min(0.1)).exp() };
+    *zoom += (goal.0 - *zoom) * k;
+    *pan += (goal.1 - *pan) * k;
+    let there = (goal.0 - *zoom).abs() < 0.003 && (goal.1 - *pan).length() < 0.5;
+    if there {
+        (*zoom, *pan) = goal;
+    } else {
+        ctx.request_repaint();
+    }
+    there
+}
+
 /// Cifras y texto destacado.
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("strong".into()))
@@ -150,11 +208,11 @@ pub fn primary(ui: &mut Ui, text: &str) -> Response {
 
 /// Fondo de una fila en la que se puede pulsar: una línea fina, y relleno al elegirla.
 pub fn row_fill(ui: &Ui, rect: Rect, r: &Response, on: bool) {
-    if on || r.hovered() {
-        ui.painter().rect_filled(rect, 5.0, if on { HOVER } else { PANEL });
-    } else {
+    let t = flip(ui.ctx(), r.id.with("fila"), on || r.hovered(), 0.12);
+    if t < 1.0 {
         rule(ui, rect);
     }
+    ui.painter().rect_filled(rect, 5.0, if on { HOVER } else { PANEL }.gamma_multiply(t));
     focus(ui, rect, r, 5.0);
 }
 /// Línea fina al pie de una fila.
@@ -186,6 +244,17 @@ pub fn sunk(ui: &mut Ui) {
     w.noninteractive.weak_bg_fill = DEEP;
 }
 
+/// Casilla con texto. El borde hace que se vea también sin marcar.
+pub fn toggle(ui: &mut Ui, on: &mut bool, text: impl Into<WidgetText>) -> Response {
+    let before = ui.visuals().widgets.clone();
+    let w = &mut ui.visuals_mut().widgets;
+    w.inactive.bg_stroke = Stroke::new(1.5, EDGE);
+    w.hovered.bg_stroke = Stroke::new(1.5, TEXT);
+    let r = ui.checkbox(on, text.into());
+    ui.visuals_mut().widgets = before;
+    r
+}
+
 /// Casilla para marcar algo como hecho.
 pub fn check(ui: &mut Ui, at: Pos2, size: f32, on: bool, id: Id, name: &str) -> Response {
     let rect = Rect::from_center_size(at, Vec2::splat(size));
@@ -193,9 +262,14 @@ pub fn check(ui: &mut Ui, at: Pos2, size: f32, on: bool, id: Id, name: &str) -> 
     r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, name));
     let line = if on { GREEN } else if r.hovered() || r.has_focus() { TEXT } else { EDGE };
     let fill = if on { GREEN } else if r.hovered() { PANEL } else { Color32::TRANSPARENT };
+    let t = flip(ui.ctx(), id.with("marca"), on, 0.22);
+    if on && t < 1.0 {
+        // Una onda al marcarla.
+        ui.painter().rect_stroke(rect.expand(7.0 * t), 4.0 + 5.0 * t, Stroke::new(2.0, GREEN.gamma_multiply(1.0 - t)), StrokeKind::Outside);
+    }
     ui.painter().rect(rect, 4.0, fill, Stroke::new(1.6, line), StrokeKind::Inside);
     if on || r.hovered() {
-        tick(ui.painter(), at, size / 22.0, if on { DEEP } else { TEXT });
+        tick(ui.painter(), at, size / 22.0 * if on { pop(t).max(0.3) } else { 1.0 }, if on { DEEP } else { TEXT });
     }
     r.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -208,10 +282,13 @@ pub fn tick(p: &Painter, at: Pos2, k: f32, color: Color32) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mark {
     Quest,
+    Plant,
+    Key,
     Hideout,
 }
 
-/// Dibujo pequeño que distingue misiones (una hoja) de hideout (una casa).
+/// Dibujo pequeño que dice para qué es un objeto: entregar en una misión (una hoja),
+/// colocarlo en la raid (una chincheta), abrir una puerta (una llave) o el hideout (una casa).
 pub fn mark(p: &Painter, at: Pos2, size: f32, what: Mark) {
     let k = size / 14.0;
     let v = |x: f32, y: f32| at + vec2(x, y) * k;
@@ -222,6 +299,18 @@ pub fn mark(p: &Painter, at: Pos2, size: f32, what: Mark) {
                 p.line_segment([v(-2.6, y), v(x, y)], Stroke::new(1.3 * k, DEEP));
             }
         }
+        Mark::Plant => {
+            p.add(Shape::convex_polygon(vec![v(-4.6, -0.6), v(4.6, -0.6), v(0.0, 6.8)], BLUE, Stroke::NONE));
+            p.circle_filled(v(0.0, -2.0), 4.9 * k, BLUE);
+            p.circle_filled(v(0.0, -2.0), 1.9 * k, DEEP);
+        }
+        Mark::Key => {
+            p.circle_stroke(v(-3.4, 0.0), 2.7 * k, Stroke::new(1.9 * k, BLUE));
+            p.line_segment([v(-0.4, 0.0), v(6.8, 0.0)], Stroke::new(1.9 * k, BLUE));
+            for (x, y) in [(3.2, 3.4), (5.9, 4.0)] {
+                p.line_segment([v(x, 0.0), v(x, y)], Stroke::new(1.8 * k, BLUE));
+            }
+        }
         Mark::Hideout => {
             p.add(Shape::convex_polygon(vec![v(0.0, -6.4), v(7.0, 0.0), v(-7.0, 0.0)], TEXT, Stroke::NONE));
             p.rect_filled(Rect::from_min_max(v(-4.6, -0.5), v(4.6, 6.0)), 0.0, TEXT);
@@ -230,10 +319,69 @@ pub fn mark(p: &Painter, at: Pos2, size: f32, what: Mark) {
     }
 }
 
-/// Botones sin fondo hasta pasar el ratón.
-pub fn quiet(ui: &mut Ui) {
-    let w = &mut ui.visuals_mut().widgets.inactive;
-    (w.weak_bg_fill, w.bg_fill, w.bg_stroke, w.fg_stroke.color) = (Color32::TRANSPARENT, Color32::TRANSPARENT, Stroke::NONE, MUTED);
+/// Iconos de la barra superior.
+#[derive(Clone, Copy)]
+pub enum Glyph<'a> {
+    /// Dos flechas en círculo, giradas ese ángulo.
+    Refresh(f32),
+    /// Una flecha que baja a una bandeja.
+    Version,
+    /// Un bocadillo con el idioma dentro.
+    Speech(&'a str),
+    /// Un galón con el nivel dentro.
+    Level(&'a str),
+    Person,
+}
+
+/// Botón de la barra superior: solo el dibujo; `name` sale al pasar el ratón.
+pub fn tool(ui: &mut Ui, what: Glyph, name: &str, lit: bool) -> Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(44.0, 38.0), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let t = flip(ui.ctx(), r.id.with("encima"), r.hovered(), 0.12);
+    ui.painter().rect_filled(rect, 5.0, if lit { ACCENT } else { PANEL.gamma_multiply(t) });
+    focus(ui, rect, &r, 5.0);
+    let ink = if lit { INK } else { MUTED.lerp_to_gamma(TEXT, t) };
+    let k = 1.0 + 0.06 * t - if r.is_pointer_button_down_on() { 0.12 } else { 0.0 };
+    glyph(ui.painter(), rect.center(), k, what, ink);
+    r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name)
+}
+
+fn glyph(p: &Painter, c: Pos2, k: f32, what: Glyph, ink: Color32) {
+    let v = |x: f32, y: f32| c + vec2(x, y) * k;
+    let pen = Stroke::new(2.0 * k, ink);
+    match what {
+        Glyph::Refresh(turn) => {
+            for half in [turn, turn + PI] {
+                let at = |a: f32| c + Vec2::angled(half + a) * 8.0 * k;
+                p.line((0..=14).map(|i| at(0.25 + i as f32 / 14.0 * (PI - 0.95))).collect(), pen);
+                let tip = half + PI - 0.7;
+                let (base, out, on) = (at(PI - 0.7), Vec2::angled(tip), Vec2::angled(tip + PI / 2.0));
+                p.add(Shape::convex_polygon(vec![base + on * 5.5 * k, base + out * 4.2 * k, base - out * 4.2 * k], ink, Stroke::NONE));
+            }
+        }
+        Glyph::Version => {
+            p.line_segment([v(0.0, -8.5), v(0.0, 2.5)], pen);
+            p.line(vec![v(-4.8, -2.0), v(0.0, 3.0), v(4.8, -2.0)], pen);
+            p.line(vec![v(-8.5, 3.0), v(-8.5, 8.0), v(8.5, 8.0), v(8.5, 3.0)], pen);
+        }
+        Glyph::Speech(code) => {
+            p.rect_stroke(Rect::from_min_max(v(-13.5, -10.5), v(13.5, 7.0)), 4.0 * k, pen, StrokeKind::Middle);
+            p.add(Shape::convex_polygon(vec![v(-8.0, 6.5), v(-0.5, 6.5), v(-8.0, 12.5)], ink, Stroke::NONE));
+            p.text(v(0.0, -1.7), Align2::CENTER_CENTER, code, bold(13.0 * k), ink);
+        }
+        Glyph::Level(n) => {
+            let edge = vec![v(-12.0, -11.5), v(12.0, -11.5), v(12.0, 4.5), v(0.0, 12.5), v(-12.0, 4.5)];
+            p.add(Shape::closed_line(edge, pen));
+            p.text(v(0.0, -2.2), Align2::CENTER_CENTER, n, bold(15.0 * k), ink);
+        }
+        Glyph::Person => {
+            p.circle_stroke(v(0.0, -4.5), 4.6 * k, pen);
+            p.line((0..=16).map(|i| {
+                let a = PI + PI * i as f32 / 16.0;
+                v(9.0 * a.cos(), 10.0 + 7.5 * a.sin())
+            }).collect(), pen);
+        }
+    }
 }
 
 /// Botón cuadrado pequeño con un signo.
@@ -242,7 +390,9 @@ pub fn sign(ui: &mut Ui, at: Pos2, text: &str, on: bool, id: Id, fill: Color32) 
     let r = ui.interact(rect.expand(4.0), id, if on { Sense::click() } else { Sense::hover() });
     r.widget_info(|| WidgetInfo::labeled(Role::Button, on, text));
     if on {
-        ui.painter().rect_filled(rect, 4.0, if r.hovered() { HOVER } else { fill });
+        let t = flip(ui.ctx(), id.with("encima"), r.hovered(), 0.1);
+        let press = if r.is_pointer_button_down_on() { 1.5 } else { 0.0 };
+        ui.painter().rect_filled(rect.shrink(press), 4.0, fill.lerp_to_gamma(HOVER, t));
     }
     ui.painter().text(at, Align2::CENTER_CENTER, text, bold(17.0), if on { TEXT } else { EDGE.gamma_multiply(0.6) });
     focus(ui, rect.expand(2.0), &r, 5.0);
@@ -265,11 +415,7 @@ pub fn slot(ui: &mut Ui, imgs: &mut Images, rect: Rect, s: Slot) -> i32 {
     let pic = Rect::from_min_size(rect.min, Vec2::splat(54.0));
     ui.painter().rect_filled(pic, 4.0, PANEL);
     paint(ui, imgs, s.icon, pic.shrink(2.0), if ok { Color32::from_white_alpha(130) } else { Color32::WHITE });
-    if ok {
-        let at = pic.right_bottom() - vec2(9.0, 9.0);
-        ui.painter().rect_filled(Rect::from_center_size(at, Vec2::splat(18.0)), 4.0, GREEN);
-        tick(ui.painter(), at, 0.8, DEEP);
-    }
+    done(ui, pic.right_bottom() - vec2(9.0, 9.0), ok, ui.scope_id().with((s.name, "listo")));
 
     let mut change = 0;
     let left = pic.right() + 10.0;
@@ -291,6 +437,16 @@ pub fn slot(ui: &mut Ui, imgs: &mut Images, rect: Rect, s: Slot) -> i32 {
     }
     ui.painter().galley(at, g, color);
     change
+}
+
+/// Marca verde en la esquina de un icono, que salta al completarse.
+pub fn done(ui: &Ui, at: Pos2, ok: bool, id: Id) {
+    let t = flip(ui.ctx(), id, ok, 0.25);
+    if ok {
+        let k = pop(t).max(0.1);
+        ui.painter().rect_filled(Rect::from_center_size(at, Vec2::splat(18.0 * k)), 4.0, GREEN);
+        tick(ui.painter(), at, 0.8 * k, DEEP);
+    }
 }
 
 /// Cantidad del hueco; se puede arrastrar o pulsar para escribirla.
@@ -363,9 +519,9 @@ pub fn icon(ui: &mut Ui, imgs: &mut Images, key: &str, size: f32) -> Response {
 }
 
 pub fn bar(ui: &mut Ui, width: f32, done: usize, total: usize) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 5.0), Sense::hover());
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 5.0), Sense::hover());
     ui.painter().rect_filled(rect, 2.5, PANEL);
-    let f = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+    let f = glide(ui.ctx(), r.id.with("barra"), if total == 0 { 0.0 } else { done as f32 / total as f32 }, 0.45);
     ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(width * f, 5.0)), 2.5, GREEN);
 }
 
@@ -391,6 +547,25 @@ pub fn stepper(ui: &mut Ui, value: u32, max: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animations_start_and_end_in_place() {
+        for f in [ease, pop] {
+            assert!(f(0.0).abs() < 1e-5 && (f(1.0) - 1.0).abs() < 1e-5);
+        }
+        // Al ir a otro valor sale de donde estaba y llega justo.
+        let (ctx, id) = (Context::default(), Id::unique("prueba"));
+        let at = |time: f64, to: f32| {
+            let mut out = 0.0;
+            let mut end = ctx.run_ui(RawInput { time: Some(time), ..Default::default() }, |ui| out = glide(ui.ctx(), id, to, 0.5));
+            end.textures_delta.clear();
+            out
+        };
+        assert_eq!([at(1.0, 10.0), at(1.1, 10.0), at(1.2, 20.0)], [10.0, 10.0, 10.0]);
+        let half = at(1.4, 20.0);
+        assert!(half > 10.0 && half < 20.0, "{half}");
+        assert_eq!([at(1.8, 20.0), at(5.0, 20.0)], [20.0, 20.0]);
+    }
 
     #[test]
     fn restock_keeps_found_in_raid_for_last() {

@@ -19,6 +19,7 @@ pub struct State {
     level: u32,
     refs: bool,
     advanced: bool,
+    still: bool,
     stations: BTreeMap<String, u8>,
     confirm: bool,
 }
@@ -27,7 +28,7 @@ impl State {
     pub fn new(p: &Progress, editing: bool) -> Self {
         Self {
             editing, faction: p.faction.clone(), level: p.level, refs: p.refs_builders,
-            advanced: p.advanced_hideout, stations: p.stations.clone(), confirm: false,
+            advanced: p.advanced_hideout, still: p.still, stations: p.stations.clone(), confirm: false,
         }
     }
 
@@ -36,6 +37,7 @@ impl State {
         p.level = self.level;
         p.refs_builders = self.refs;
         p.advanced_hideout = self.advanced;
+        p.still = self.still;
         for s in &cat.stations {
             if let Some(n) = self.stations.get(&s.id) && *n != p.station(s) {
                 p.set_station(s, *n, false);
@@ -67,10 +69,10 @@ impl State {
                         });
 
                         section(ui, "Modificadores que cambian el hideout");
-                        ui.checkbox(&mut self.refs, "Ref's Builders");
+                        toggle(ui, &mut self.refs, "Ref's Builders");
                         ui.label(muted("Los módulos se construyen con monedas GP y medallas Lega, salvo el alijo. Las cantidades no están publicadas: las anotas tú en cada módulo."));
                         ui.add_space(4.0);
-                        ui.checkbox(&mut self.advanced, "Advanced Hideout");
+                        toggle(ui, &mut self.advanced, "Advanced Hideout");
                         ui.label(muted("Empiezas con módulos ya construidos. Indica abajo cuáles tienes."));
 
                         if self.advanced || self.editing {
@@ -95,6 +97,9 @@ impl State {
                                 }
                             });
                         }
+
+                        section(ui, "Aspecto");
+                        toggle(ui, &mut self.still, "Quitar las animaciones");
 
                         ui.add_space(20.0);
                         ui.horizontal(|ui| {

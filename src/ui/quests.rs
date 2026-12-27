@@ -321,7 +321,7 @@ impl State {
             }
             for c in checks {
                 let mut on = cx.p.confirmed.contains(&c);
-                if ui.checkbox(&mut on, condition(&c, lang)).on_hover_text("Márcalo cuando lo cumplas; el programa no puede comprobarlo").changed() {
+                if toggle(ui, &mut on, condition(&c, lang)).on_hover_text("Márcalo cuando lo cumplas; el programa no puede comprobarlo").changed() {
                     cx.out.push(Action::Confirm(c, on));
                 }
             }
@@ -435,7 +435,7 @@ pub fn thousands(n: u32) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push('.');
         }
         out.push(c);

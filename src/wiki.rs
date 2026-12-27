@@ -217,6 +217,12 @@ impl Wiki {
     /// La wiki decide qué misiones están vigentes: retira las históricas y añade
     /// las que tarkov.dev no tiene, incluidas las de temporada.
     pub fn merge(&self, cat: &mut Catalog, items: &HashMap<String, Item>) {
+        let ids: HashMap<String, String> = items.iter().map(|(id, i)| (fold(&i.name.en), id.clone())).collect();
+        for m in &mut cat.atlas {
+            if let Some(p) = self.page(&m.name) {
+                crate::exits::check(m, &p.text, &ids);
+            }
+        }
         cat.season = self.season.clone();
         let listed: HashSet<&str> = self.listed.iter().map(|t| self.real(t)).collect();
         if listed.len() >= MIN_LISTED {
@@ -452,7 +458,7 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     ok.then(|| (n, l[n..l.len() - n].trim()))
 }
 
-fn section<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+pub fn section<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     sections(text).into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, b)| b)
 }
 
@@ -511,7 +517,7 @@ fn parse_quest(
         }
         let verb = |v: &[&str]| v.iter().any(|x| desc.starts_with(x));
         let kind = if verb(&["Hand over"]) { "giveItem" }
-            else if verb(&["Stash", "Place"]) { "plantItem" }
+            else if verb(&["Stash", "Place", "Plant "]) && !verb(&["Plant or "]) { "plantItem" }
             else if verb(&["Eliminate"]) { "shoot" }
             else { "other" };
         let wanted = if kind == "giveItem" || kind == "plantItem" {
@@ -519,7 +525,7 @@ fn parse_quest(
         } else {
             Vec::new()
         };
-        let count = re!(r"^(?:Eliminate|Hand over|Find|Stash|Place|Locate and [Nn]eutralize)(?: the| any)? (\d[\d,]*)\b")
+        let count = re!(r"^(?:Eliminate|Hand over|Find|Stash|Place|Plant|Locate and [Nn]eutralize)(?: the| any)? (\d[\d,]*)\b")
             .captures(&desc).and_then(|c| c[1].replace(',', "").parse().ok()).unwrap_or(1);
         // "Find X in raid" y, en otra línea, "Hand over the item".
         let mut fir = desc.contains("in raid");
@@ -738,6 +744,16 @@ mod tests {
         let o = parse_quest("T", q, &Catalog::default(), &items).objectives;
         assert_ne!(o[1].id, o[2].id);
         assert_eq!((o[1].fir, o[2].fir), (true, false));
+    }
+
+    #[test]
+    fn planted_items_are_recognised() {
+        let q = "==Objectives==\n* Plant a [[Signal Jammer|Signal jammer]] at the sawmill on [[Woods]]\n* Plant or deactivate the [[Signal Jammer|device]] 3 times\n";
+        let ids = [(fold("Signal Jammer"), "jam".to_owned())];
+        let items = ids.iter().map(|(n, i)| (n.clone(), i)).collect();
+        let o = parse_quest("T", q, &Catalog::default(), &items).objectives;
+        assert_eq!((o[0].kind.as_str(), o[0].consumes()), ("plantItem", true));
+        assert!(!o[1].consumes());
     }
 
     #[test]

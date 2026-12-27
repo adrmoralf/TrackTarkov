@@ -81,8 +81,9 @@ pub fn run(status: &dyn Fn(String)) -> Result<Outcome, String> {
         warnings.push(format!("{e}. Uso la última lista de misiones guardada."));
     }
     let titles: Vec<String> = {
-        let mut t: Vec<String> = tarkovdev::build(&|_| None)?.catalog.tasks.into_iter()
-            .map(|t| t.wiki_title).filter(|t| !t.is_empty()).chain(wiki.listed.iter().cloned()).collect();
+        let first = tarkovdev::build(&|_| None)?.catalog;
+        let mut t: Vec<String> = first.tasks.into_iter()
+            .map(|t| t.wiki_title).filter(|t| !t.is_empty()).chain(first.atlas.into_iter().map(|m| m.name)).chain(wiki.listed.iter().cloned()).collect();
         t.sort();
         t.dedup();
         t
@@ -199,6 +200,15 @@ mod tests {
         println!("{} mapas, {plans} con plano, {} puntos, {inside}/{total} dentro del plano", c.atlas.len(), spots.len());
         assert!(plans >= 8 && total > 300 && inside * 100 >= total * 98);
         assert!(c.atlas.iter().all(|m| m.minutes > 0));
+        for m in &c.atlas {
+            println!("== {}: {} salidas, {} marcas, plano {}", m.name, m.exits.len(), m.places.len(), m.plan.is_some());
+            for e in &m.exits {
+                println!("  {}{} {} | {}", if e.pmc { "P" } else { "-" }, if e.scav { "S" } else { "-" }, e.name.en, e.needs.iter().map(|n| n.es.as_str()).collect::<Vec<_>>().join(" / "));
+            }
+            for p in m.places.iter().filter(|p| p.kind == Kind::Transit) {
+                println!("  T {} | {}", p.name, p.needs.iter().map(|n| n.es.as_str()).collect::<Vec<_>>().join(" / "));
+            }
+        }
 
         // Nada de lo que sale disponible al empezar puede depender de otra cosa.
         let open = |p: &crate::progress::Progress| -> Vec<&Task> {

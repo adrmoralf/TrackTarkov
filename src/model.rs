@@ -115,8 +115,10 @@ pub struct MapInfo {
     pub name: String,
     pub minutes: u32,
     pub players: String,
-    /// Extracciones de PMC y compartidas.
     pub exits: Vec<Exit>,
+    /// Lo demás que se puede señalar en el plano.
+    #[serde(default)]
+    pub places: Vec<Place>,
     pub plan: Option<Plan>,
 }
 
@@ -125,6 +127,71 @@ pub struct Exit {
     pub name: Text,
     pub x: f32,
     pub z: f32,
+    #[serde(default = "yes")]
+    pub pmc: bool,
+    #[serde(default)]
+    pub scav: bool,
+    /// Lo que pide para poder salir por ella.
+    #[serde(default)]
+    pub needs: Vec<Text>,
+    #[serde(default)]
+    pub item: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Paso a otro mapa.
+    Transit,
+    Lock,
+    Switch,
+    Boss,
+    /// Nombre de una zona.
+    #[default]
+    Name,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+pub struct Place {
+    pub kind: Kind,
+    pub name: String,
+    pub x: f32,
+    pub z: f32,
+    #[serde(default)]
+    pub needs: Vec<Text>,
+    /// La llave o el objeto que pide.
+    #[serde(default)]
+    pub item: Option<String>,
+    /// Tamaño del nombre de una zona o probabilidad de un jefe.
+    #[serde(default)]
+    pub size: f32,
+}
+
+/// Qué se señala en los planos.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub struct MapLayers {
+    pub goals: bool,
+    pub pmc: bool,
+    pub scav: bool,
+    pub transits: bool,
+    pub names: bool,
+    pub locks: bool,
+    pub switches: bool,
+    pub bosses: bool,
+}
+
+impl MapLayers {
+    pub const NONE: Self = Self { goals: false, pmc: false, scav: false, transits: false, names: false, locks: false, switches: false, bosses: false };
+}
+
+impl Default for MapLayers {
+    fn default() -> Self {
+        Self { goals: true, pmc: true, scav: false, transits: true, names: true, locks: false, switches: false, bosses: false }
+    }
 }
 
 /// Plano dibujado y cómo se sitúan en él las coordenadas del juego.
@@ -135,17 +202,33 @@ pub struct Plan {
     pub rotation: f32,
     pub min: (f32, f32),
     pub max: (f32, f32),
+    /// Otras plantas: su nombre y la capa del dibujo.
+    #[serde(default)]
+    pub floors: Vec<(String, String)>,
 }
+
+/// Prefijo de los planos vectoriales: `plano:<mapa>:<huella>[:<capa>]`.
+pub const PLAN: &str = "plano:";
+/// Prefijo de los planos en losas: `losas:<x0>,<y0>,<x1>,<y1>:<url>`.
+pub const TILES: &str = "losas:";
 
 impl Plan {
     pub fn new(key: String, rotation: f32, a: (f32, f32), b: (f32, f32)) -> Self {
         let (p, q) = (turn(rotation, a), turn(rotation, b));
-        Self { key, rotation, min: (p.0.min(q.0), p.1.min(q.1)), max: (p.0.max(q.0), p.1.max(q.1)) }
+        Self { key, rotation, min: (p.0.min(q.0), p.1.min(q.1)), max: (p.0.max(q.0), p.1.max(q.1)), floors: Vec::new() }
     }
     /// Posición en el dibujo, de 0 a 1 en cada eje.
     pub fn place(&self, x: f32, z: f32) -> (f32, f32) {
         let p = turn(self.rotation, (x, z));
         ((p.0 - self.min.0) / (self.max.0 - self.min.0), (p.1 - self.min.1) / (self.max.1 - self.min.1))
+    }
+    /// Clave de la imagen de una planta; 0 es la principal.
+    pub fn image(&self, floor: usize) -> String {
+        let Some((_, layer)) = floor.checked_sub(1).and_then(|i| self.floors.get(i)) else { return self.key.clone() };
+        match self.key.strip_prefix(TILES).and_then(|k| k.split_once(':')) {
+            Some((range, _)) => format!("{TILES}{range}:{layer}"),
+            None => format!("{}:{layer}", self.key),
+        }
     }
     /// Ancho entre alto.
     pub fn ratio(&self) -> f32 {
@@ -153,7 +236,7 @@ impl Plan {
     }
 }
 
-fn turn(degrees: f32, (x, z): (f32, f32)) -> (f32, f32) {
+pub fn turn(degrees: f32, (x, z): (f32, f32)) -> (f32, f32) {
     let (s, c) = degrees.to_radians().sin_cos();
     (x * c - z * s, -(x * s + z * c))
 }

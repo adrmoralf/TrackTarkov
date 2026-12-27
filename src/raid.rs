@@ -121,7 +121,7 @@ pub fn plan(cat: &Catalog, p: &Progress, d: &Derived, map: &str) -> Raid {
                 }
                 for w in wants(p, o) {
                     stop.ready &= w.missing() == 0;
-                    let is_key = o.keys.iter().any(|g| *g == w.items);
+                    let is_key = o.keys.contains(&w.items);
                     let e = kit.entry(w.key.clone()).or_insert_with(|| (Kit { need: 0, ..w.clone() }, is_key));
                     // Una llave sirve para todas; lo que se coloca se gasta.
                     e.0.need = if is_key { e.0.need.max(1) } else { e.0.need + w.need };
