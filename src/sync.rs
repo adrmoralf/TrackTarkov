@@ -1,0 +1,180 @@
+//! Actualización en segundo plano.
+use crate::{model::*, store, tarkovdev, wiki::Wiki};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, sync::mpsc::{Receiver, channel}};
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Changed,
+    Removed,
+    WikiEdited,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Change {
+    pub when: u64,
+    pub kind: ChangeKind,
+    pub task: String,
+    pub name: Text,
+    pub detail: String,
+}
+
+pub struct Outcome {
+    pub catalog: Catalog,
+    pub wiki: Wiki,
+    pub changes: Vec<Change>,
+    pub warnings: Vec<String>,
+}
+
+pub enum Msg {
+    Status(String),
+    Done(Box<Outcome>),
+    Failed(String),
+}
+
+pub fn load_catalog() -> Option<Catalog> {
+    let mut c: Catalog = store::load(&store::cache().join("catalog.json"))?;
+    c.reindex();
+    (c.version == CATALOG_VERSION && !c.tasks.is_empty()).then_some(c)
+}
+pub fn load_wiki() -> Wiki {
+    store::load(&store::cache().join("wiki.json")).unwrap_or_default()
+}
+pub fn load_changes() -> Vec<Change> {
+    store::load(&store::dir().join("novedades.json")).unwrap_or_default()
+}
+
+pub fn spawn(ctx: eframe::egui::Context) -> Receiver<Msg> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let send = |m| {
+            let _ = tx.send(m);
+            ctx.request_repaint();
+        };
+        send(match run(&|s| send(Msg::Status(s))) {
+            Ok(o) => Msg::Done(Box::new(o)),
+            Err(e) => Msg::Failed(e),
+        });
+    });
+    rx
+}
+
+pub fn run(status: &dyn Fn(String)) -> Result<Outcome, String> {
+    let agent = tarkovdev::agent();
+    let old = load_catalog();
+    let mut wiki = load_wiki();
+    let mut warnings = Vec::new();
+
+    if let Err(e) = tarkovdev::download(&agent, status) {
+        if old.is_none() {
+            return Err(e);
+        }
+        warnings.push(format!("{e}. Sigo con los últimos datos guardados."));
+    }
+    // Primera pasada solo para saber qué páginas de la wiki hacen falta.
+    if let Err(e) = wiki.refresh_list(&agent) {
+        warnings.push(format!("{e}. Uso la última lista de misiones guardada."));
+    }
+    let titles: Vec<String> = {
+        let mut t: Vec<String> = tarkovdev::build(&|_| None)?.catalog.tasks.into_iter()
+            .map(|t| t.wiki_title).filter(|t| !t.is_empty()).chain(wiki.listed.iter().cloned()).collect();
+        t.sort();
+        t.dedup();
+        t
+    };
+    let mut edited = Vec::new();
+    match wiki.refresh(&agent, &titles, status) {
+        Ok(e) => edited.extend(e),
+        Err(e) => warnings.push(format!("{e}. Las guías pueden no estar al día.")),
+    }
+    status("Buscando misiones de temporada".into());
+    match wiki.refresh_season(&agent) {
+        Ok(e) => edited.extend(e),
+        Err(e) => warnings.push(format!("{e}. Las misiones de temporada pueden no estar al día.")),
+    }
+
+    let mut built = tarkovdev::build(&|t| wiki.ll(t))?;
+    wiki.merge(&mut built.catalog, &built.all_items);
+    let catalog = built.finish();
+    if let Some(old) = &old && catalog.tasks.len() * 2 < old.tasks.len() {
+        return Err(format!(
+            "La descarga solo trae {} misiones de {}. Conservo los datos anteriores.",
+            catalog.tasks.len(), old.tasks.len()
+        ));
+    }
+    let changes = old.as_ref().map(|o| diff(o, &catalog, &wiki, &edited)).unwrap_or_default();
+    let disk = |e: std::io::Error| format!("No se pudieron guardar los datos: {e}");
+    store::save(&store::cache().join("wiki.json"), &wiki, false).map_err(disk)?;
+    store::save(&store::cache().join("catalog.json"), &catalog, false).map_err(disk)?;
+    Ok(Outcome { catalog, wiki, changes, warnings })
+}
+
+fn diff(old: &Catalog, new: &Catalog, wiki: &Wiki, edited: &[String]) -> Vec<Change> {
+    let when = now();
+    let mk = |kind, t: &Task, detail: &str| Change { when, kind, task: t.id.clone(), name: t.name.clone(), detail: detail.into() };
+    let before: HashMap<&str, &Task> = old.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut out = Vec::new();
+    for t in &new.tasks {
+        match before.get(t.id.as_str()) {
+            None => out.push(mk(ChangeKind::Added, t, "Misión nueva")),
+            Some(o) if *o != t => {
+                let mut what = Vec::new();
+                if o.objectives != t.objectives {
+                    what.push("objetivos");
+                }
+                if o.rewards != t.rewards {
+                    what.push("recompensas");
+                }
+                if (&o.prereqs, o.player_level, o.ll, o.pool, &o.trader_levels, &o.reputation)
+                    != (&t.prereqs, t.player_level, t.ll, t.pool, &t.trader_levels, &t.reputation)
+                {
+                    what.push("requisitos");
+                }
+                if what.is_empty() {
+                    what.push("datos generales");
+                }
+                out.push(mk(ChangeKind::Changed, t, &format!("Cambios en {}", what.join(", "))));
+            }
+            _ => {}
+        }
+        if edited.iter().any(|e| e == wiki.real(&t.wiki_title)) {
+            out.push(mk(ChangeKind::WikiEdited, t, "Página de la wiki editada"));
+        }
+    }
+    out.extend(old.tasks.iter().filter(|t| !new.index.contains_key(&t.id)).map(|t| mk(ChangeKind::Removed, t, "Misión retirada")));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prueba contra los servidores reales: `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "usa la red"]
+    fn live() {
+        let dir = std::env::temp_dir().join("tracktarkov-test");
+        // SAFETY: es la única prueba que toca el entorno y se lanza por separado.
+        unsafe { std::env::set_var("TRACKTARKOV_DIR", &dir) };
+        let o = run(&|s| println!("{s}")).unwrap();
+        println!("avisos: {:?}", o.warnings);
+        let c = &o.catalog;
+        println!("{} misiones, {} objetos, {} mapas {:?}, temporada {:?}", c.tasks.len(), c.items.len(), c.maps.len(), c.maps, c.season);
+        let count = |f: &dyn Fn(&Task) -> bool| c.tasks.iter().filter(|t| f(t)).count();
+        println!("solo wiki {}, sin comerciante {}, sin objetivos {}", count(&|t| t.id.starts_with("wiki:")),
+            count(&|t| t.trader.is_empty()), count(&|t| t.objectives.is_empty()));
+        for t in c.tasks.iter().filter(|t| t.id.starts_with("wiki:") && (t.seasonal || !t.notes.is_empty() || t.any_prereq || t.prereqs.is_empty())) {
+            println!("  notas {:?} niveles {:?} una={}", t.notes, t.trader_levels.len(), t.any_prereq);
+            println!("- {} ({}) mapas {:?} previas {:?}", t.name.en, c.trader_name(&t.trader), t.maps, t.prereqs);
+            for ob in &t.objectives {
+                println!("    x{} {} fir={} items={:?}", ob.count, ob.text.en, ob.fir, ob.items.iter().map(|i| c.item_name(i, Lang::Es)).collect::<Vec<_>>());
+            }
+        }
+        assert!(o.warnings.is_empty());
+        assert!(c.tasks.len() > 400 && c.stations.len() > 20 && c.season.is_some());
+        assert!(c.tasks.iter().any(|t| t.seasonal));
+        let again = run(&|_| {}).unwrap();
+        println!("segunda pasada: {} cambios", again.changes.len());
+    }
+}

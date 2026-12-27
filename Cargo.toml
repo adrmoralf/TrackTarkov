@@ -1,0 +1,24 @@
+[package]
+name = "tracktarkov"
+version = "0.1.0"
+edition = "2024"
+description = "Tracker local de misiones y hideout de Escape from Tarkov"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "links", "clipboard", "accesskit"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+regex = "1.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3.6", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu", "snapshot"] }
