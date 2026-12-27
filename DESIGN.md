@@ -48,7 +48,7 @@ spacing:
 
 # Design System: TrackTarkov
 
-Los valores viven en `src/ui/theme.rs` y los del plano, en `PLAN_CSS` (`src/images.rs`). Si cambian allí, hay que cambiarlos aquí.
+Los valores viven en `src/ui/theme.rs` y los del plano, en `PLAN_CSS` y `tones` (`src/images.rs`). Si cambian allí, hay que cambiarlos aquí.
 
 ## Overview
 
@@ -65,6 +65,8 @@ Es sobria a propósito: el usuario pidió algo elegante y serio en lugar de la v
 - **Hecho (verde apagado):** completado o listo para entregar.
 
 **Regla del oro:** si no falta nada, no hay oro en la pantalla.
+
+**Planos:** usan tonos parecidos a los de los mapas de la wiki, con el terreno verde, el agua azul y los edificios ocres. Algunos mapas cambian la base: Reserve lleva edificios amarillos, Interchange es verde oscuro, Factory y The Lab son grises, Ground Zero tiene edificios negros con borde claro y Streets, un color por barrio. Las marcas llevan borde oscuro para leerse sobre cualquiera.
 
 ## Typography
 
@@ -91,6 +93,8 @@ Esquinas poco redondas y casillas cuadradas. En el plano, un número relleno es 
 - **Objeto (`slot`):** icono, cantidad, botones y nombre. Si falta, la cantidad va en oro; si está, el icono se apaga y lleva una marca verde. La cantidad se puede pulsar para escribirla.
 - **Icono de objeto (`items::tile`):** cuadrado con lo que falta abajo a la derecha y para qué es arriba a la izquierda (`mark`: hoja para misiones, casa para hideout). Una marca azul junto al número indica encontrado en raid. Al pulsarlo se abre su ficha; el nombre no se ve antes.
 - **Plano del hideout (`hideout.rs`):** habitaciones con paredes, puertas y pasillos. Hondo si no está construido, ficha si lo está, borde claro el elegido. Una flecha clara indica que se puede subir ya.
+- **Plantas (`raid.rs`, `column`):** una columna de botones sobre el plano, con la más alta arriba. El número es cuántas de tus misiones pasan por esa planta. Al elegir una, las marcas de las demás se apagan.
+- **Edificio (`buildings.rs`):** contorno y nombre en el plano. Al pulsarlo se acerca, lo de alrededor se apaga y dentro se ven sus plantas, sus cerraduras con el nombre y sus objetivos. Se sale con el botón, con Esc, pulsando fuera o alejando la vista.
 - **Fila (`row_fill`):** línea fina al pie; relleno al pasar el ratón o elegirla.
 - **Casilla (`check`):** marca algo como hecho con un clic. Siempre sale el aviso con Deshacer.
 - **Contador (`stepper`, `sign`):** menos, cantidad y más.

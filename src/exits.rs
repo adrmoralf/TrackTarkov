@@ -173,7 +173,7 @@ mod tests {
         ==Transits==\n{| class=\"wikitable\"\n!Transit\n!Name\n!Faction\n!Requirements\n|-\n!x\n!Transit to The Lab\n|PMC\n|Only available 1 min after raid start<br/>[[File:K.png|link=Lab card]] per player\n|}\n";
 
     fn exit(name: &str, x: f32) -> Exit {
-        Exit { name: Text::same(name), x, z: 0.0, pmc: true, scav: false, needs: Vec::new(), item: None, fee: 0 }
+        Exit { name: Text::same(name), x, z: 0.0, y: None, pmc: true, scav: false, needs: Vec::new(), item: None, fee: 0 }
     }
 
     #[test]

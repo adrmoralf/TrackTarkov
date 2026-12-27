@@ -8,7 +8,8 @@ pub struct Stop {
     pub task: usize,
     /// Índices de los objetivos que se hacen aquí.
     pub goals: Vec<usize>,
-    pub spots: Vec<(f32, f32)>,
+    /// Posición (x, z) y altura.
+    pub spots: Vec<(f32, f32, Option<f32>)>,
     /// Se tiene todo lo que hay que llevar.
     pub ready: bool,
 }
@@ -115,8 +116,8 @@ pub fn plan(cat: &Catalog, p: &Progress, d: &Derived, map: &str) -> Raid {
             let mut stop = Stop { task: i, goals, spots: Vec::new(), ready: true };
             for o in stop.goals.iter().map(|k| &t.objectives[*k]) {
                 for s in o.spots.iter().filter(|s| s.map == map) {
-                    if !stop.spots.contains(&(s.x, s.z)) {
-                        stop.spots.push((s.x, s.z));
+                    if !stop.spots.contains(&(s.x, s.z, s.y)) {
+                        stop.spots.push((s.x, s.z, s.y));
                     }
                 }
                 for w in wants(p, o) {

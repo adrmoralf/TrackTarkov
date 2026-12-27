@@ -31,14 +31,17 @@ TrackTarkov lleva la cuenta de las misiones, los objetos y el hideout de tu **pe
 
 Eliges mapa y ves juntos los objetivos pendientes, dónde están y lo que te falta por llevar. Un número relleno es una misión lista; uno solo con borde dorado, una a la que le falta algo.
 
-<img src="docs/capturas/filtros.png" alt="Menú de filtros del plano: objetivos, salidas de PMC y de Scav, pasos a otros mapas, nombres de zonas, cerraduras, palancas y jefes" width="263" align="right">
+<img src="docs/capturas/filtros.png" alt="Menú de filtros del plano: objetivos, salidas de PMC y de Scav, pasos a otros mapas, edificios, nombres de zonas, cerraduras, palancas y jefes" width="261" align="right">
 
 - La rueda acerca, se arrastra para mover el plano y con doble clic vuelve entero.
-- Se puede cambiar de planta.
+- **Plantas:** en los mapas que las tienen, unos botones cambian de una a otra y dicen cuántas de tus misiones pasan por cada una.
+- **Edificios:** pulsa uno, como los Dorms de Customs o el centro comercial de Interchange, para verlo por dentro con sus plantas, sus cerraduras y tus objetivos. Se sale con Esc.
 - **Filtros** enciende o apaga las salidas de PMC y de Scav, los pasos a otros mapas, las cerraduras, las palancas y los jefes.
 - Una salida rellena está abierta sin más. Una hueca pide algo, y al pasar el ratón dice qué.
 
 <br clear="both">
+
+![Los Dorms de Customs por dentro: la tercera planta, con las cerraduras de cada habitación, un objetivo y los botones para cambiar de planta](docs/capturas/interior.png)
 
 ### Misiones
 
@@ -143,7 +146,7 @@ Está escrito en Rust con [egui](https://github.com/emilk/egui). En [docs/desarr
 ## De dónde sale todo
 
 - **[Wiki oficial](https://escapefromtarkov.fandom.com)**: qué misiones están vigentes y en qué orden, niveles de lealtad, guías, y qué salidas tiene cada mapa y qué piden. Textos e imágenes con licencia CC BY-NC-SA.
-- **[tarkov.dev](https://tarkov.dev)**: objetivos y su posición, objetos, recompensas, hideout, precios, trueques, fabricación y textos en español. También los planos de The Lab, The Labyrinth e Icebreaker, con los colores cambiados.
+- **[tarkov.dev](https://tarkov.dev)**: objetivos y su posición, objetos, recompensas, hideout, precios, trueques, fabricación y textos en español. También los planos de The Lab, The Labyrinth e Icebreaker, con los colores cambiados, y las imágenes del interior de los edificios.
 - **[tarkov-dev-svg-maps](https://github.com/the-hideout/tarkov-dev-svg-maps)**, por Shebuka y colaboradores: los demás planos, con los colores cambiados. CC BY-NC-SA 4.0; su licencia prohíbe usarlos en trampas.
 - **[Source Serif 4](https://github.com/adobe-fonts/source-serif)** y **[Source Sans 3](https://github.com/adobe-fonts/source-sans)**, de Adobe: las letras. OFL (`assets/*-OFL.txt`).
 

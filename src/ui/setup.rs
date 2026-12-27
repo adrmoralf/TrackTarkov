@@ -157,7 +157,7 @@ impl State {
                             }
                         }
                         section(ui, "Créditos");
-                        ui.label(muted("Misiones y guías: wiki oficial de Escape from Tarkov (CC BY-NC-SA). Objetivos, objetos y hideout: tarkov.dev. Planos: tarkov-dev-svg-maps, por Shebuka y colaboradores (CC BY-NC-SA 4.0), con los colores cambiados. Letras: Source Serif 4 y Source Sans 3, de Adobe (OFL)."));
+                        ui.label(muted("Misiones y guías: wiki oficial de Escape from Tarkov (CC BY-NC-SA). Objetivos, objetos y hideout: tarkov.dev. Planos: tarkov-dev-svg-maps, por Shebuka y colaboradores (CC BY-NC-SA 4.0), con los colores cambiados. Interiores de los edificios: tarkov.dev. Letras: Source Serif 4 y Source Sans 3, de Adobe (OFL)."));
                         ui.horizontal(|ui| {
                             ui.hyperlink_to("Wiki", "https://escapefromtarkov.fandom.com");
                             ui.hyperlink_to("tarkov.dev", "https://tarkov.dev");

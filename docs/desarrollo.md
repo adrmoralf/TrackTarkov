@@ -15,6 +15,7 @@
 | `src/market.rs` | Comprar, cambiar o fabricar un objeto |
 | `src/raid.rs` | Qué hacer y qué llevar en cada mapa |
 | `src/images.rs` | Imágenes y planos |
+| `src/buildings.rs` | Edificios que se abren en el plano, con su recuadro y sus plantas |
 | `src/ui/` | Interfaz (`theme.rs` tiene los colores) |
 
 El diseño está descrito en [DESIGN.md](../DESIGN.md).
@@ -37,19 +38,22 @@ Las que usan la red y la GPU se lanzan aparte, con una carpeta de pruebas:
 $env:TRACKTARKOV_DIR = "$env:TEMP\tktest"
 cargo test live -- --ignored
 cargo test tour -- --ignored
+cargo test ui::tests::raid -- --ignored
+cargo test floors -- --ignored
+cargo test interiors -- --ignored
 cargo test motion -- --ignored
 cargo test published -- --ignored
 ```
 
-`tour` recorre la interfaz sin abrir ventanas y deja capturas en `capturas`. `motion` deja fotogramas de las animaciones en `animaciones`.
+`tour`, `raid` y `floors` recorren la interfaz sin abrir ventanas y dejan capturas en `capturas`. `interiors` comprueba que cada planta de cada edificio tiene imagen. `motion` deja fotogramas de las animaciones en `animaciones`.
 
-Las capturas del README (`docs/capturas`) salen de `tour`: `raid-a`, `raid-t-filtros`, `3-detalle`, `6-objetos-ficha`, `6-objetos-formas`, `9-hideout-generador` y `8-arbol`, algunas recortadas. No uses `16-marcado-automatico`: enseña la ruta de tu usuario.
+Las capturas del README (`docs/capturas`) salen de `raid` (`raid-a`, `raid-t-filtros` y `raid-w-dorms`) y de `tour`: `3-detalle`, `6-objetos-ficha`, `6-objetos-formas`, `9-hideout-generador` y `8-arbol`, algunas recortadas. No uses `16-marcado-automatico`: enseña la ruta de tu usuario.
 
 ## Publicar una versión
 
 Cambia `version` en `Cargo.toml`, haz el commit y sube una etiqueta con lo que cambia. GitHub la compila y la publica.
 
 ```
-git tag -a v0.3.0 -m "Lo que cambia"
-git push origin main v0.3.0
+git tag -a v0.4.0 -m "Lo que cambia"
+git push origin main v0.4.0
 ```

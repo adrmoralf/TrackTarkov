@@ -128,7 +128,7 @@ fn raid_tour(h: &mut H) {
     }
 
     // Con todo a la vista, en los mapas con más marcas y en los que van en losas.
-    let all = MapLayers { goals: true, pmc: true, scav: true, transits: true, names: true, locks: true, switches: true, bosses: true };
+    let all = MapLayers { goals: true, pmc: true, scav: true, transits: true, names: true, locks: true, switches: true, bosses: true, buildings: true };
     h.state_mut().apply(vec![Action::Layers(all)], &egui::Context::default());
     assert_eq!(saved().map_layers, all);
     for (name, n) in [("Reserve", "k"), ("Interchange", "l"), ("The Lab", "m"), ("The Labyrinth", "n"), ("Icebreaker", "o"), ("Ground Zero", "p"), ("Lighthouse", "q"), ("Terminal", "r"), ("End of the Line", "s")] {
@@ -147,13 +147,18 @@ fn raid_tour(h: &mut H) {
     h.get_by_role_and_label(accesskit::Role::CheckBox, "Salidas de Scav").click();
     h.run_steps(5);
     click(h, "Filtros");
-    h.get_by_role(accesskit::Role::ComboBox).click();
-    h.run_steps(5);
-    h.get_by_label("Sótano").click();
+    h.get_by_role_and_label(accesskit::Role::Button, "Sótano").click();
     shot(h, "raid-u-sotano");
     click(h, "Acercar");
     click(h, "Acercar");
     shot(h, "raid-v-cerca");
+    h.state_mut().raid = Default::default();
+    h.run_steps(4);
+    until(h, "plano", |a| !a.imgs.loading());
+    enter(h, "Dorms");
+    h.get_by_role_and_label(accesskit::Role::Button, "3.ª planta").click();
+    h.hover_at(pos2(1420.0, 880.0));
+    shot(h, "raid-w-dorms");
     h.state_mut().raid = Default::default();
     h.run_steps(4);
 
@@ -188,6 +193,140 @@ fn raid_tour(h: &mut H) {
     a.p = start;
     a.undo.clear();
     a.d = Derived::new(&a.cat, &a.p);
+}
+
+fn enter(h: &mut H, building: &str) {
+    h.get_by_role(accesskit::Role::ComboBox).click();
+    h.run_steps(5);
+    h.get_all_by_label_contains(building).last().unwrap().click();
+    h.run_steps(60);
+    assert!(h.query_by_label("Volver al mapa").is_some(), "no se ha abierto {building}");
+}
+
+fn ready<'a>() -> H<'a> {
+    assert!(std::env::var_os("TRACKTARKOV_DIR").is_some(), "define TRACKTARKOV_DIR para no tocar el progreso real");
+    let mut h = Harness::builder().with_size([1440.0, 900.0]).wgpu().build_eframe(|cc| App::new(&cc.egui_ctx));
+    h.input_mut().max_texture_side = Some(8192);
+    until(&mut h, "sincronización", |a| a.job.is_none());
+    h.state_mut().p = Progress { setup_done: true, season: h.state().cat.season.as_ref().map_or(1, |s| s.number), level: 40, raid_map: "Reserve".into(), ..Default::default() };
+    h.state_mut().setup = None;
+    let cat = &h.state().cat;
+    h.state_mut().d = Derived::new(cat, &h.state().p);
+    h.run_steps(10);
+    h
+}
+
+/// La tabla de edificios y los datos cuadran, y todas las plantas tienen imagen.
+#[test]
+#[ignore = "usa la red y la GPU"]
+fn interiors() {
+    let h = &mut ready();
+    let atlas = h.state().cat.atlas.clone();
+    let mut keys = Vec::new();
+    for name in crate::buildings::MAPS {
+        let plan = atlas.iter().find(|m| m.name == name).and_then(|m| m.plan.as_ref()).unwrap_or_else(|| panic!("falta {name}"));
+        for b in crate::buildings::of(name) {
+            for f in plan.stack().into_iter().filter(|f| *f == 0 || b.floors.contains(&plan.floor(*f).rank)) {
+                keys.push((format!("{name}, {}, {}", b.name, plan.floor(f).name), plan.close_up(f, &b.area).unwrap().key));
+            }
+            for rank in b.floors {
+                assert!(plan.floors.iter().any(|f| f.rank == *rank), "{name}: {} no tiene la planta {rank}", b.name);
+            }
+        }
+    }
+    for some in keys.chunks(24) {
+        for (_, k) in some {
+            let _ = h.state_mut().imgs.get(k);
+        }
+        for _ in 0..1200 {
+            let a = h.state_mut();
+            let ctx = egui::Context::default();
+            a.imgs.poll(&ctx);
+            if !a.imgs.loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        for (what, k) in some {
+            assert!(h.state().imgs.is_ready(k), "sin imagen: {what} ({k})");
+        }
+        h.state_mut().imgs.keep_plans(&[]);
+    }
+    println!("{} plantas de edificios con imagen", keys.len());
+}
+
+#[test]
+#[ignore = "usa la red y la GPU"]
+fn raid() {
+    raid_tour(&mut ready());
+}
+
+/// Plantas de los mapas y edificios por dentro.
+#[test]
+#[ignore = "usa la red y la GPU"]
+fn floors() {
+    let h = &mut ready();
+    let go = |h: &mut H, map: &str| {
+        h.state_mut().apply(vec![Action::Map(map.into())], &egui::Context::default());
+        h.run_steps(10);
+    };
+    go(h, "Reserve");
+    shot(h, "p-reserve");
+    for (floor, n) in [("3.ª planta", "3"), ("Búnkeres", "b")] {
+        h.get_by_role_and_label(accesskit::Role::Button, floor).click();
+        shot(h, &format!("p-reserve-{n}"));
+    }
+    enter(h, "White Knight");
+    shot(h, "p-reserve-caballo-b");
+    h.get_by_role_and_label(accesskit::Role::Button, "2.ª planta").click();
+    shot(h, "p-reserve-caballo-2");
+    // Al salir, el mapa vuelve a la planta en la que estaba.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(60);
+    assert!(h.query_by_label("Volver al mapa").is_none());
+    shot(h, "p-reserve-salir");
+    for (map, building, floor, n) in [
+        ("Customs", "Dorms", "3.ª planta", "dorms"), ("Interchange", "ULTRA Mall", "1.ª (garaje)", "mall"), ("Factory", "Office", "2.ª planta", "oficinas"),
+        ("Shoreline", "West Wing", "2.ª planta", "oeste"), ("Streets of Tarkov", "Pinewood", "2.ª planta", "pinewood"), ("Ground Zero", "TerraGroup", "2.ª planta", "terra"),
+    ] {
+        go(h, map);
+        shot(h, &format!("p-{n}-mapa"));
+        enter(h, building);
+        shot(h, &format!("p-{n}-1"));
+        h.get_by_role_and_label(accesskit::Role::Button, floor).click();
+        shot(h, &format!("p-{n}-2"));
+        click(h, "Volver al mapa");
+        h.run_steps(40);
+    }
+    // Un clic en el plano abre el edificio y otro fuera de él lo cierra.
+    go(h, "Factory");
+    until(h, "plano", |a| !a.imgs.loading());
+    h.run_steps(5);
+    let tap = |h: &mut H, x: f32, y: f32| {
+        h.hover_at(pos2(x, y));
+        h.run_steps(2);
+        h.drag_at(pos2(x, y));
+        h.step();
+        h.drop_at(pos2(x, y));
+        h.run_steps(30);
+    };
+    tap(h, 538.0, 419.0);
+    assert!(h.query_by_label("Volver al mapa").is_some(), "pulsar Office Building tiene que abrirlo");
+    tap(h, 690.0, 500.0);
+    assert!(h.query_by_label("Volver al mapa").is_some(), "pulsar dentro no lo cierra");
+    tap(h, 980.0, 600.0);
+    assert!(h.query_by_label("Volver al mapa").is_none(), "pulsar fuera lo cierra");
+    // Alejarse también.
+    go(h, "Customs");
+    shot(h, "p-customs");
+    enter(h, "Dorms");
+    for _ in 0..3 {
+        if h.query_by_label("Volver al mapa").is_some() {
+            click(h, "Alejar");
+            h.run_steps(40);
+        }
+    }
+    assert!(h.query_by_label("Volver al mapa").is_none(), "alejarse tiene que salir del edificio");
 }
 
 /// El juego apunta en sus registros una misión empezada, otra terminada y una raid.
@@ -311,7 +450,6 @@ fn tour() {
     let prapor = h.state().cat.traders.iter().find(|t| t.name == "Prapor").unwrap().id.clone();
     assert_eq!(saved().loyalty[&prapor], 1);
     assert!(h.state().p.unasked(&h.state().cat).is_empty() && h.state().d.closed.len() == 3);
-    raid_tour(&mut h);
     h.state_mut().tab = Tab::Quests;
     shot(&mut h, "2-misiones");
 
