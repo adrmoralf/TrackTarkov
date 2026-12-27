@@ -86,6 +86,8 @@ struct PlanSource {
     bounds: [(f32, f32); 2],
     main: Floor,
     floors: Vec<Floor>,
+    /// Nombre, recuadro y plantas, sin la baja, del sitio que va aparte.
+    detail: Option<(&'static str, [f32; 4], Vec<Floor>)>,
     grid: Option<TileGrid>,
     names: Vec<Place>,
 }
@@ -115,11 +117,18 @@ fn floor_rank(en: &str) -> i32 {
     })
 }
 
-/// El hotel de Shoreline y lo que tiene al lado: fuera, el monte está más alto que sus plantas.
-const RESORT: [f32; 4] = [-130.0, -180.0, -380.0, -55.0];
+/// Los sitios que merecen un plano aparte, con las plantas que tienen. En esos mapas, las
+/// plantas no aportan nada fuera de ellos.
+fn detail(slug: &str) -> Option<(&'static str, [f32; 4], &'static [i32])> {
+    match slug {
+        "shoreline" => Some(("Resort", [-125.0, -185.0, -382.0, -55.0], &[-1, 2, 3])),
+        "customs" => Some(("Dorms", [250.0, 118.0, 158.0, 197.0], &[2, 3])),
+        _ => None,
+    }
+}
 
 /// Qué alturas y qué recuadros ocupa una planta.
-fn zones(slug: &str, layer: &Value) -> Vec<Zone> {
+fn zones(layer: &Value) -> Vec<Zone> {
     let mut out = Vec::new();
     for e in arr(layer, "extents") {
         let (Some(low), Some(high)) = (e["height"][0].as_f64(), e["height"][1].as_f64()) else { continue };
@@ -128,13 +137,10 @@ fn zones(slug: &str, layer: &Value) -> Vec<Zone> {
             let n = |i: usize, k: usize| b[i][k].as_f64().map(|n| n as f32);
             Some([n(0, 0)?, n(0, 1)?, n(1, 0)?, n(1, 1)?])
         }).collect();
-        match slug {
-            _ if !boxes.is_empty() => boxes.into_iter().for_each(|b| add(Some(b))),
-            // La ciudad está en cuesta: la altura sola no dice la planta.
-            "streets-of-tarkov" => {}
-            "shoreline" => add(Some(RESORT)),
-            _ => add(None),
+        if boxes.is_empty() {
+            add(None);
         }
+        boxes.into_iter().for_each(|b| add(Some(b)));
     }
     out
 }
@@ -154,26 +160,41 @@ fn plan_sources() -> Vec<PlanSource> {
             (Some(a), Some(b), Some(c), Some(d)) if m["tilePath"].is_string() => Some(TileGrid {
                 scale: [a, b, c, d],
                 side: m["tileSize"].as_f64().unwrap_or(256.0) as f32,
-                zoom: num(m, "maxZoom").clamp(TILE_ZOOM, 7),
             }),
             _ => None,
         };
         let mut main = Floor { name: "1.ª planta".into(), rank: 1, tiles: s(m, "tilePath"), ..Default::default() };
-        if slug == "icebreaker" {
-            (main.name, main.rank) = ("Infirmary (0)".into(), 0);
+        match slug.as_str() {
+            "icebreaker" => (main.name, main.rank) = ("Infirmary (0)".into(), 0),
+            "reserve" => main.name = "Superficie".into(),
+            _ => {}
         }
-        let mut floors = Vec::new();
+        let (mut floors, mut inner) = (Vec::new(), Vec::new());
+        let site = detail(&slug);
         for l in arr(m, "layers") {
             let en = s(l, "name");
-            let f = Floor {
-                name: floor_name(&en), rank: floor_rank(&en), zones: zones(&slug, l),
-                layer: if svg { s(l, "svgLayer") } else { String::new() }, tiles: s(l, "tilePath"),
+            let rank = floor_rank(&en);
+            if site.is_some_and(|(_, _, ranks)| ranks.contains(&rank)) {
+                inner.push(Floor { name: floor_name(&en), rank, zones: zones(l), layer: s(l, "svgLayer"), tiles: String::new() });
+            }
+            // En los demás, las plantas de arriba son cuatro edificios sueltos: no merecen un mapa.
+            let useful = match slug.as_str() {
+                _ if site.is_some() => false,
+                "streets-of-tarkov" | "ground-zero" => false,
+                "reserve" => rank < 0,
+                _ => true,
             };
+            if !useful {
+                continue;
+            }
+            // De los búnkeres de Reserve, las losas traen las salas y el dibujo solo manchas.
+            let (layer, tiles) = if svg && slug != "reserve" { (s(l, "svgLayer"), String::new()) } else { (String::new(), s(l, "tilePath")) };
+            let f = Floor { name: floor_name(&en), rank, zones: zones(l), layer, tiles };
             if f.layer == "First_Floor" {
                 // En Interchange el dibujo enseña de entrada la segunda planta, sobre el garaje.
                 let below = |z: &Zone| Zone { low: -1000.0, high: z.low, area: z.area };
                 floors.push(Floor {
-                    name: "1.ª (garaje)".into(), rank: 1, layer: format!("-{}", f.layer), tiles: std::mem::take(&mut main.tiles),
+                    name: "1.ª (garaje)".into(), rank: 1, layer: format!("-{}", f.layer), tiles: String::new(),
                     zones: f.zones.iter().map(below).collect(),
                 });
                 (main.name, main.rank) = (f.name, f.rank);
@@ -187,6 +208,7 @@ fn plan_sources() -> Vec<PlanSource> {
         }).collect();
         Some(PlanSource {
             slug, main, floors, grid, names,
+            detail: site.filter(|_| svg).map(|(name, area, _)| (name, area, inner)),
             svg: svg.then(|| s(m, "svgPath")),
             rotation: m["coordinateRotation"].as_f64().unwrap_or(0.0) as f32,
             bounds: [corner(&b[0])?, corner(&b[1])?],
@@ -228,8 +250,9 @@ pub fn download_plans(agent: &ureq::Agent) -> Res<()> {
             .map(|(p, url)| scope.spawn(move || mirror(agent, url, &dir.join(format!("{}.svg", p.slug))))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("fallo interno".into()))).collect()
     });
-    // Restos de versiones anteriores, que guardaban las losas ya coloreadas.
-    for old in fs::read_dir(&dir).into_iter().flatten().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("losas-")) {
+    // Restos de versiones anteriores: losas ya coloreadas y fotos de edificios.
+    let stale = |n: &str| n.starts_with("losas-") || n.starts_with("interior-");
+    for old in fs::read_dir(&dir).into_iter().flatten().flatten().filter(|f| stale(&f.file_name().to_string_lossy())) {
         let _ = fs::remove_file(old.path());
     }
     results.into_iter().collect::<Res<()>>().map_err(fail)
@@ -673,6 +696,10 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
         let mut places = places(m, &mt, &mobs, &map_name);
         places.extend(source.iter().flat_map(|p| p.names.iter().cloned()));
         let plan = source.and_then(build_plan);
+        let detail = plan.as_ref().zip(source.and_then(|p| p.detail.as_ref())).map(|(plan, (name, area, floors))| {
+            let main = Floor { name: "1.ª planta".into(), rank: 1, layer: "First_Floor".into(), ..Default::default() };
+            Detail { name: (*name).into(), area: *area, plan: plan.zoomed(area, main, floors.clone()) }
+        });
         let mut ids: Vec<String> = maps_raw.values().filter(|x| base_map(&x.normalized_name, &slugs) == m.normalized_name)
             .filter_map(|x| x.name_id.clone()).collect();
         ids.sort();
@@ -684,6 +711,7 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
             exits,
             places,
             plan,
+            detail,
         }
     }).collect();
     atlas.sort_by(|a, b| a.name.cmp(&b.name));
@@ -750,33 +778,46 @@ mod tests {
     fn heights_tell_the_floor() {
         let layer = serde_json::json!({ "extents": [{ "height": [2.7, 6.5], "bounds": [[[245, 123], [163, 192], "Dorms"]] }] });
         let mut plan = Plan::new(String::new(), 180.0, (0.0, 0.0), (300.0, 300.0));
-        plan.floors = vec![Floor { zones: zones("customs", &layer), ..Default::default() }];
+        plan.floors = vec![Floor { zones: zones(&layer), ..Default::default() }];
         assert_eq!(plan.level(200.0, 150.0, Some(4.0)), Some(1));
         assert_eq!(plan.level(200.0, 150.0, Some(1.0)), Some(0));
         assert_eq!(plan.level(10.0, 10.0, Some(4.0)), Some(0), "fuera del edificio");
         assert_eq!(plan.level(200.0, 150.0, None), None);
-        // En Streets, sin recuadro, la altura no basta.
-        let loose = serde_json::json!({ "extents": [{ "height": [10, 15] }] });
-        plan.floors = vec![Floor { zones: zones("streets-of-tarkov", &loose), ..Default::default() }];
-        assert_eq!(plan.level(200.0, 150.0, Some(12.0)), None);
+        // Una planta sin alturas: no se puede asegurar nada.
+        plan.floors.push(Floor::default());
+        assert_eq!(plan.level(200.0, 150.0, Some(1.0)), None);
+    }
+
+    #[test]
+    fn a_site_has_its_own_plan() {
+        let whole = Plan::new(format!("{PLAN}shoreline:0"), 180.0, (0.0, 0.0), (-400.0, -200.0));
+        let floor = |layer: &str| Floor { layer: layer.into(), ..Default::default() };
+        let near = whole.zoomed(&[-100.0, -50.0, -200.0, -100.0], floor("First_Floor"), vec![floor("Second_Floor")]);
+        assert_eq!(near.image(0), "plano:shoreline:0:First_Floor:0.25000,0.50000,0.50000,0.75000");
+        assert_eq!(near.image(1), "plano:shoreline:0:Second_Floor:0.25000,0.50000,0.50000,0.75000");
+        assert!(near.shows(-150.0, -75.0) && !near.shows(-50.0, -75.0) && whole.shows(-500.0, 0.0));
+        let (u, v) = near.place(-150.0, -75.0);
+        assert!((u - 0.5).abs() < 0.001 && (v - 0.5).abs() < 0.001, "{u} {v}");
     }
 
     #[test]
     fn tiles_cover_the_plan() {
         // Datos reales de The Lab: el portón del hangar queda en el pasillo de la derecha.
         let p = PlanSource {
-            slug: "the-lab".into(), rotation: 270.0, bounds: [(-80.0, -477.0), (-287.0, -193.0)], names: vec![], svg: None,
+            slug: "the-lab".into(), rotation: 270.0, bounds: [(-80.0, -477.0), (-287.0, -193.0)], names: vec![], svg: None, detail: None,
             main: Floor { tiles: "u/1".into(), ..Default::default() }, floors: vec![Floor { tiles: "u/tec".into(), ..Default::default() }],
-            grid: Some(TileGrid { scale: [0.575, 281.2, 0.575, 193.7], side: 175.0, zoom: 6 }),
+            grid: Some(TileGrid { scale: [0.575, 281.2, 0.575, 193.7], side: 175.0 }),
         };
-        let plan = build_plan(&p).unwrap();
+        let mut plan = build_plan(&p).unwrap();
         assert_eq!((plan.key.as_str(), plan.image(1).as_str()), ("losas:0,1,8,7:u/1", "losas:0,1,8,7:u/tec"));
         let (u, v) = plan.place(-170.0, -219.0);
         assert!((u - 0.887).abs() < 0.005 && (v - 0.564).abs() < 0.005, "{u} {v}");
-        // De cerca, más detalle y solo el trozo que hace falta.
-        let near = plan.close_up(1, &[-160.0, -230.0, -180.0, -210.0]).unwrap();
-        assert!(near.key.starts_with("interior:6,") && near.key.ends_with(":u/tec"), "{}", near.key);
-        assert!(near.min.0 < u && u < near.max.0 && near.min.1 < v && v < near.max.1 && near.max.0 - near.min.0 < 0.15, "{near:?}");
+        assert_eq!(plan.overlay(1), None, "ya va en losas");
+        // En un plano dibujado, las salas van encima y en su sitio.
+        plan.key = format!("{PLAN}reserve:0");
+        let rooms = plan.overlay(1).unwrap();
+        assert_eq!(rooms.key, "salas:0,2,16,14:u/tec");
+        assert!(rooms.min.0.abs() < 0.001 && (rooms.max.1 - 1.0).abs() < 0.001 && plan.overlay(0).is_none(), "{rooms:?}");
     }
 
     #[test]

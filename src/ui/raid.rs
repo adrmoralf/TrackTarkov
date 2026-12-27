@@ -1,6 +1,6 @@
 //! Próxima raid: el plano, qué hacer allí y lo que hay que llevar.
 use super::{Action, Ctx, theme::*};
-use crate::{buildings::{self, Building}, model::*, raid::{self, Raid, Stop}};
+use crate::{model::*, raid::{self, Raid, Stop}};
 use eframe::egui::*;
 use std::sync::Arc;
 
@@ -17,31 +17,29 @@ pub struct State {
     opened: f64,
     drawn: (String, f64),
     marks: Option<f64>,
-    /// El edificio que se está viendo por dentro.
-    inside: Option<Inside>,
-}
-
-struct Inside {
-    /// Cuál es, en la lista de su mapa.
-    at: usize,
-    since: f64,
-    /// Zoom con el que se ve entero.
-    zoom: f32,
-    /// Zoom, posición y planta que tenía el mapa antes de entrar.
-    back: (f32, Vec2, usize),
+    /// El plano del sitio aparte, en lugar del mapa entero.
+    detail: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { hover: None, zoom: 1.0, pan: Vec2::ZERO, shown: String::new(), floor: 0, goal: None, opened: 0.0, drawn: (String::new(), 0.0), marks: None, inside: None }
+        Self { hover: None, zoom: 1.0, pan: Vec2::ZERO, shown: String::new(), floor: 0, goal: None, opened: 0.0, drawn: (String::new(), 0.0), marks: None, detail: false }
     }
 }
 
 pub const PLANS_URL: &str = "https://github.com/the-hideout/tarkov-dev-svg-maps";
 /// Ancho de la lista de mapas.
 const NAV: f32 = 172.0;
-/// Zoom máximo del mapa.
-const NEAR: f32 = 8.0;
+/// El botón que vuelve del plano de un sitio.
+const WHOLE: &str = "Mapa entero";
+
+/// Lo que se elige en la columna de plantas.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Whole,
+    Detail,
+    Floor(usize),
+}
 
 impl State {
     pub fn show(&mut self, ui: &mut Ui, cx: &mut Ctx) {
@@ -90,18 +88,22 @@ impl State {
         let facts = p.layout_no_wrap(facts.join(", "), FontId::proportional(16.0), MUTED);
         let end = area.left() + name.size().x.max(facts.size().x).max(NAV) + 24.0;
         let below = area.top() + 104.0;
-        // Los botones de las plantas van entre la lista de mapas y el plano.
-        let column = map.plan.as_ref().filter(|p| !p.floors.is_empty()).map_or(0.0, |plan| {
-            let names = (0..=plan.floors.len()).map(|f| p.layout_no_wrap(plan.floor(f).name.clone(), medium(14.0), TEXT).size().x);
-            names.fold(0.0, f32::max) + 46.0
-        });
+        let shown = map.detail.as_ref().filter(|_| self.detail).map(|d| &d.plan).or(map.plan.as_ref());
+        // Los botones de las plantas van entre la lista de mapas y el plano. Su ancho no cambia
+        // al pasar del mapa entero a un sitio.
+        let mut names: Vec<&str> = map.plan.iter().chain(map.detail.as_ref().map(|d| &d.plan)).filter(|p| !p.floors.is_empty())
+            .flat_map(|p| (0..=p.floors.len()).map(|f| p.floor(f).name.as_str())).collect();
+        if let Some(d) = &map.detail {
+            names.extend([WHOLE, &d.name]);
+        }
+        let column = names.iter().map(|n| p.layout_no_wrap((*n).to_owned(), medium(14.0), TEXT).size().x + 46.0).fold(0.0, f32::max);
         let nav_end = area.left() + NAV + 24.0 + if column > 0.0 { column + 8.0 } else { 0.0 };
         let end = end.max(nav_end);
 
         // El plano va al lado del nombre o debajo, donde quepa más grande.
         let low = Rect::from_min_max(pos2(nav_end, below), area.max);
         let mut spot = low;
-        if let Some(plan) = &map.plan {
+        if let Some(plan) = shown {
             let beside = Rect::from_min_max(pos2(end, area.top()), area.max);
             let view = extent(plan, map);
             let ratio = plan.ratio() * view.width() / view.height();
@@ -110,7 +112,7 @@ impl State {
                 spot = beside;
             }
         }
-        let hot = match &map.plan {
+        let hot = match shown {
             Some(plan) => {
                 let stairs = Rect::from_min_max(pos2(area.left() + NAV + 18.0, below), pos2(area.left() + NAV + 18.0 + column, area.bottom()));
                 self.canvas(ui, cx, plan, map, now, spot, stairs)
@@ -139,53 +141,29 @@ impl State {
     fn canvas(&mut self, ui: &mut Ui, cx: &mut Ctx, plan: &Plan, map: &MapInfo, now: &Raid, rect: Rect, stairs: Rect) -> Option<usize> {
         let (bar, rect) = rect.split_top_bottom_at_y(rect.top() + BAR);
         let r = ui.interact(rect, ui.scope_id().with("plano"), Sense::click_and_drag());
+        let ctx = ui.ctx().clone();
         // El dibujo, con margen para las salidas que quedan fuera de él.
         let view = extent(plan, map);
+        let order = plan.stack();
         let ratio = plan.ratio() * view.width() / view.height();
         let fit = vec2(rect.width(), rect.width() / ratio);
         let fit = if fit.y > rect.height() { vec2(rect.height() * ratio, rect.height()) } else { fit };
-        let ctx = ui.ctx().clone();
-        let known = buildings::of(&map.name);
-        if self.inside.is_some() && !Popup::is_any_open(&ctx) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.leave();
-        }
         if r.double_clicked() {
-            match &self.inside {
-                // El segundo clic de quien entra con un doble clic no lo saca.
-                Some(i) if clock(&ctx) - i.since < 0.6 => {}
-                Some(_) => self.leave(),
-                None => self.goal = Some((1.0, Vec2::ZERO)),
-            }
+            self.goal = Some((1.0, Vec2::ZERO));
         }
-        let far = self.inside.as_ref().map_or(NEAR, |i| i.zoom * 3.0);
         if let Some(m) = ui.input(|i| i.pointer.hover_pos()).filter(|m| r.contains_pointer() && rect.contains(*m)) {
             let k = ui.input(|i| (i.smooth_scroll_delta().y * 0.0025).exp() * i.zoom_delta());
             if k != 1.0 {
-                let (z, from) = ((self.zoom * k).clamp(1.0, far), m - rect.center());
+                let (z, from) = ((self.zoom * k).clamp(1.0, 8.0), m - rect.center());
                 self.pan = from - (from - self.pan) * (z / self.zoom);
                 (self.zoom, self.goal) = (z, None);
-                self.leave_if_far(k, z);
             }
         }
-        // Por dentro se puede arrastrar más: un edificio del borde también se ve centrado.
-        let slack = |zoom: f32, inside: bool| (fit * zoom - rect.size()).max(Vec2::ZERO) / 2.0 + if inside { rect.size() / 2.0 } else { Vec2::ZERO };
-        let frame = |b: &Building| {
-            let [(a, b), (c, d)] = [plan.place(b.area[0], b.area[1]), plan.place(b.area[2], b.area[3])];
-            Rect::from_two_pos(pos2(a, b), pos2(c, d))
-        };
-        let work = |b: &Building| now.stops.iter().filter(|s| s.spots.iter().any(|s| b.holds(s.0, s.1))).count();
-        let mut enter = None;
-        match self.toolbar(ui, cx, known, &work, bar) {
-            Some(Tool::Zoom(k)) => {
-                let (zoom, pan) = self.goal.unwrap_or((self.zoom, self.pan));
-                let z = (zoom * k).clamp(1.0, far);
-                let edge = slack(z, self.inside.is_some());
-                self.goal = Some((z, (pan * (z / zoom)).clamp(-edge, edge)));
-                self.leave_if_far(k, z);
-            }
-            Some(Tool::Enter(i)) => enter = Some(i),
-            Some(Tool::Leave) => self.leave(),
-            None => {}
+        let slack = |zoom: f32| (fit * zoom - rect.size()).max(Vec2::ZERO) / 2.0;
+        if let Some(k) = self.toolbar(ui, cx, bar) {
+            let (zoom, pan) = self.goal.unwrap_or((self.zoom, self.pan));
+            let z = (zoom * k).clamp(1.0, 8.0);
+            self.goal = Some((z, (pan * (z / zoom)).clamp(-slack(z), slack(z))));
         }
         if r.dragged() {
             self.goal = None;
@@ -194,83 +172,49 @@ impl State {
         if let Some(g) = self.goal && chase(&ctx, &mut self.zoom, &mut self.pan, g) {
             self.goal = None;
         }
-        // Al salir, el tope de siempre no cuenta hasta que la vista llega.
-        let slack = slack(self.zoom, self.inside.is_some() || self.goal.is_some());
+        let slack = slack(self.zoom);
         self.pan = self.pan.clamp(-slack, slack);
         let sheet = Rect::from_center_size(rect.center() + self.pan, fit * self.zoom);
-        let at = |uv: Pos2| sheet.min + sheet.size() * ((uv - view.min) / view.size());
-        let to = |x: f32, z: f32| {
-            let (u, v) = plan.place(x, z);
-            at(pos2(u, v))
-        };
+        let at = |uv: Pos2| sheet.min + sheet.size() * (uv - view.min) / view.size();
+        let to = |x: f32, z: f32| at(plan.place(x, z).into());
         let p = ui.painter_at(rect);
-        let open = self.inside.as_ref().and_then(|i| known.get(i.at));
-        // Las plantas del edificio se cargan todas juntas: así se pasa de una a otra al momento.
-        let levels: Vec<usize> = plan.stack().into_iter().filter(|f| *f == 0 || open.is_none_or(|b| b.floors.contains(&plan.floor(*f).rank))).collect();
-        let rooms: Vec<(usize, Patch)> = open.iter().flat_map(|b| levels.iter().filter_map(|f| Some((*f, plan.close_up(*f, &b.area)?)))).collect();
-        // Con un edificio abierto, el mapa de alrededor se queda como estaba.
-        let whole = self.inside.as_ref().map_or(self.floor, |i| i.back.2);
-        let (image, over) = (plan.image(whole), plan.overlay(whole));
-        let mut used = vec![plan.key.clone(), image.clone()];
-        used.extend(over.iter().chain(rooms.iter().map(|r| &r.1)).map(|p| p.key.clone()));
+        // Si son pocas plantas, sus planos se quedan en memoria para cambiar al momento.
+        let (image, over) = (plan.image(self.floor), plan.overlay(self.floor));
+        let used: Vec<String> = order.iter().filter(|f| **f == self.floor || self.detail || order.len() == 2)
+            .flat_map(|f| [Some(plan.image(*f)), plan.overlay(*f).map(|o| o.key)]).flatten().chain([plan.key.clone()]).collect();
         cx.imgs.keep_plans(&used);
-        let patch = |p: &Patch| Rect::from_min_max(at(pos2(p.min.0, p.min.1)), at(pos2(p.max.0, p.max.1)));
-        let whole_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        match cx.imgs.get(&image) {
-            Ok(Some(t)) => {
-                let name = over.as_ref().map_or(&image, |o| &o.key);
+        let name = over.as_ref().map_or(&image, |o| &o.key);
+        match cx.imgs.get(name) {
+            Ok(Some(_)) => {
                 if self.drawn.0 != *name {
                     self.drawn = (name.clone(), clock(&ctx));
                 }
                 self.marks.get_or_insert(clock(&ctx) + 0.12);
-                let come = ease(since(&ctx, self.drawn.1, 0.4));
-                let sheet = Rect::from_min_max(at(whole_uv.min), at(whole_uv.max)).scale_from_center(0.96 + 0.04 * come);
-                // Una planta sin dibujo va encima del mapa apagado.
-                p.image(t.id(), sheet, whole_uv, Color32::WHITE.gamma_multiply(come * if over.is_some() { 0.4 } else { 1.0 }));
-                if let Some(o) = &over {
-                    match cx.imgs.get(&o.key) {
-                        Ok(Some(t)) => { p.image(t.id(), patch(o), whole_uv, Color32::WHITE.gamma_multiply(come)); }
-                        Ok(None) => { p.text(rect.center(), Align2::CENTER_CENTER, "Descargando la planta", medium(16.0), TEXT); }
-                        Err(()) => { p.text(rect.center(), Align2::CENTER_CENTER, "No se ha podido descargar esta planta. Pulsa Actualizar.", medium(16.0), TEXT); }
-                    }
+            }
+            Ok(None) => {}
+            Err(()) => { self.marks.get_or_insert(clock(&ctx)); }
+        }
+        let come = ease(since(&ctx, self.drawn.1, 0.4));
+        let mut trouble = None;
+        // Una planta sin dibujo va encima del plano apagado.
+        let mut sheets = vec![(image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), if over.is_some() { 0.32 } else { 1.0 })];
+        sheets.extend(over.iter().map(|o| (o.key.clone(), Rect::from_min_max(o.min.into(), o.max.into()), 1.0)));
+        for (key, part, dim) in sheets {
+            match cx.imgs.get(&key) {
+                Ok(Some(t)) => {
+                    let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    p.image(t.id(), Rect::from_min_max(at(part.min), at(part.max)), whole, Color32::WHITE.gamma_multiply(come * dim));
                 }
-            }
-            Ok(None) => {
-                p.text(rect.center(), Align2::CENTER_CENTER, "Dibujando el plano", medium(16.0), MUTED);
-            }
-            Err(()) => {
-                self.marks.get_or_insert(clock(&ctx));
-                p.text(rect.center(), Align2::CENTER_CENTER, "No se ha podido dibujar el plano. Pulsa Actualizar.", medium(16.0), MUTED);
+                Ok(None) => trouble = Some("Dibujando el plano"),
+                Err(()) => trouble = Some("No se ha podido dibujar el plano. Pulsa Actualizar."),
             }
         }
-
-        // El edificio abierto: lo de alrededor se apaga y dentro se ve la planta elegida.
-        let dim = flip(&ctx, r.id.with("dentro"), open.is_some(), 0.25);
-        if dim > 0.0 {
-            p.rect_filled(rect, 0.0, DEEP.gamma_multiply(0.72 * dim));
+        if let Some(text) = trouble {
+            p.text(rect.center(), Align2::CENTER_CENTER, text, medium(16.0), TEXT);
         }
-        let hall = open.map(|b| { let f = frame(b); Rect::from_min_max(at(f.min), at(f.max)) });
-        if let Some(hall) = hall {
-            let q = p.with_clip_rect(rect.intersect(hall));
-            q.rect_filled(hall, 0.0, PANEL.gamma_multiply(dim));
-            let mut paint = |floor: usize, k: f32| match rooms.iter().find(|r| r.0 == floor).map(|(_, p)| (cx.imgs.get(&p.key), patch(p))) {
-                Some((Ok(Some(t)), at)) => { q.image(t.id(), at, whole_uv, Color32::WHITE.gamma_multiply(k * dim)); None }
-                Some((Ok(None), _)) => Some("Descargando la planta"),
-                _ => Some("No se ha podido descargar esta planta. Pulsa Actualizar."),
-            };
-            if self.floor > 0 {
-                paint(0, 0.22);
-            }
-            if let Some(text) = paint(self.floor, 1.0) {
-                p.text(hall.intersect(rect).center(), Align2::CENTER_CENTER, text, medium(16.0), TEXT);
-            }
-            p.rect_stroke(hall, 0.0, Stroke::new(2.0, ACCENT.gamma_multiply(dim)), StrokeKind::Outside);
-        }
-        // Qué se ve de una marca: con una planta elegida, lo de las demás se aparta.
-        let picked = open.is_some() || self.floor > 0;
-        let (floor, here) = (self.floor, |x: f32, z: f32| open.is_none_or(|b| b.holds(x, z)));
-        let same = |x: f32, z: f32, y: Option<f32>| !picked || plan.level(x, z, y).is_none_or(|l| l == floor);
-        let story = |x: f32, z: f32, y: Option<f32>| plan.level(x, z, y).filter(|l| *l > 0 || open.is_some()).map(|l| plan.floor(l).name.as_str());
+        // Con una planta elegida, las marcas de las demás se apartan.
+        let same = |x: f32, z: f32, y: Option<f32>| (self.floor == 0 && !self.detail) || plan.level(x, z, y).is_none_or(|l| l == self.floor);
+        let story = |x: f32, z: f32, y: Option<f32>| plan.level(x, z, y).filter(|_| !plan.floors.is_empty()).map(|l| plan.floor(l).name.as_str());
 
         // Las marcas saltan una tras otra cuando ya se ve el plano.
         let on = if self.marks.is_some() { cx.p.map_layers } else { MapLayers::NONE };
@@ -282,7 +226,7 @@ impl State {
         let mut level: Vec<(bool, Option<&str>)> = Vec::new();
         for (n, s) in now.stops.iter().enumerate().filter(|_| on.goals) {
             for mine in [true, false] {
-                for (x, z, y) in s.spots.iter().copied().filter(|(x, z, y)| here(*x, *z) && same(*x, *z, *y) == mine) {
+                for (x, z, y) in s.spots.iter().copied().filter(|(x, z, y)| plan.shows(*x, *z) && same(*x, *z, *y) == mine) {
                     let at = to(x, z);
                     if !pins.iter().any(|(m, q)| *m == n && q.distance(at) < radius * 2.2) {
                         pins.push((n, at));
@@ -292,20 +236,17 @@ impl State {
             }
         }
         spread(&mut pins, radius * 2.0 + 3.0);
-        let count = |f: usize| now.stops.iter().filter(|s| on.goals && s.spots.iter().any(|(x, z, y)| here(*x, *z) && plan.level(*x, *z, *y) == Some(f))).count();
-        self.column(ui, plan, &levels, &count, stairs);
-
+        let count = |f: usize| now.stops.iter().filter(|s| on.goals && s.spots.iter().any(|(x, z, y)| plan.shows(*x, *z) && plan.level(*x, *z, *y) == Some(f))).count();
         let mut busy: Vec<Rect> = pins.iter().map(|(_, c)| Rect::from_center_size(*c, Vec2::splat(radius * 2.0))).collect();
-        let photo = rooms.iter().find(|r| r.0 == self.floor).map(|r| &r.1).or(over.as_ref()).is_some_and(|p| p.key.starts_with(INSIDE));
         let credit = ui.put(Rect::from_min_size(rect.left_bottom() - vec2(0.0, 18.0), vec2(150.0, 18.0)), |ui: &mut Ui| {
             let (text, url) = if plan.key.starts_with(TILES) { ("Plano: tarkov.dev", "https://tarkov.dev") } else { ("Plano: the-hideout", PLANS_URL) };
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.hyperlink_to(RichText::new(text).size(12.5).color(MUTED), url)).inner
         });
         busy.push(credit.rect);
-        if photo {
+        if over.is_some() {
             // El dibujo sigue debajo: se nombran los dos.
-            let r = ui.put(Rect::from_min_size(credit.rect.right_top() + vec2(14.0, 0.0), vec2(150.0, 18.0)), |ui: &mut Ui| {
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.hyperlink_to(RichText::new("Interior: tarkov.dev").size(12.5).color(MUTED), "https://tarkov.dev")).inner
+            let r = ui.put(Rect::from_min_size(credit.rect.right_top() + vec2(14.0, 0.0), vec2(170.0, 18.0)), |ui: &mut Ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.hyperlink_to(RichText::new("Búnkeres: tarkov.dev").size(12.5).color(MUTED), "https://tarkov.dev")).inner
             });
             busy.push(r.rect);
         }
@@ -317,28 +258,19 @@ impl State {
         // nombres, por orden de importancia, donde quede un hueco.
         let mut tips: Vec<(Pos2, Tip)> = Vec::new();
         let mut names: Vec<(Pos2, &str, Color32)> = Vec::new();
-        // Los edificios que se pueden abrir, con su contorno.
-        let mut doors: Vec<(usize, Rect)> = Vec::new();
-        if on.buildings && open.is_none() {
-            for (i, b) in known.iter().enumerate() {
-                let f = frame(b);
-                let f = Rect::from_min_max(at(f.min), at(f.max));
-                doors.push((i, Rect::from_center_size(f.center(), f.size().max(Vec2::splat(16.0)))));
-            }
-        }
         let wanted: Vec<&str> = now.kit.iter().flat_map(|k| &k.items).map(String::as_str).collect();
-        for e in map.exits.iter().filter(|e| ((on.pmc && e.pmc) || (on.scav && e.scav)) && here(e.x, e.z)) {
+        for e in map.exits.iter().filter(|e| ((on.pmc && e.pmc) || (on.scav && e.scav)) && plan.shows(e.x, e.z) && (!self.detail || same(e.x, e.z, e.y))) {
             let c = to(e.x, e.z);
             let color = if e.pmc { ICE } else { MUTED };
             names.push((c, &e.name.en, color));
             tips.push((c, Tip { sign: Sign::Exit { scav: !e.pmc, open: e.needs.is_empty() }, title: &e.name.en, about: side(e).into(), needs: &e.needs, item: e.item.as_deref(), floor: story(e.x, e.z, e.y) }));
         }
-        for q in map.places.iter().filter(|q| here(q.x, q.z) && same(q.x, q.z, q.y)) {
+        for q in map.places.iter().filter(|q| plan.shows(q.x, q.z) && same(q.x, q.z, q.y)) {
             let (show, sign, about) = match q.kind {
                 Kind::Transit => (on.transits, Sign::Transit, "Paso a otro mapa".to_owned()),
                 Kind::Lock => {
                     let mine = wanted.contains(&q.name.as_str());
-                    (on.locks || open.is_some() || (on.goals && mine), Sign::Lock, if mine { "La pide una de tus misiones" } else { "Cerradura" }.to_owned())
+                    (on.locks || self.detail || (on.goals && mine), Sign::Lock, if mine { "La pide una de tus misiones" } else { "Cerradura" }.to_owned())
                 }
                 Kind::Switch => (on.switches, Sign::Switch, "Palanca o botón".to_owned()),
                 Kind::Boss => (on.bosses, Sign::Boss, format!("Aparece aquí en el {} % de las raids", (q.size * 100.0).round().max(1.0))),
@@ -352,8 +284,8 @@ impl State {
             match q.kind {
                 Kind::Transit => names.push((c, title, BLUE)),
                 Kind::Boss => names.push((c, title, RED)),
-                // Por dentro hay sitio para decir qué abre cada una.
-                Kind::Lock if open.is_some() => names.push((c, short(title), TEXT)),
+                // De cerca hay sitio para decir qué abre cada una.
+                Kind::Lock if self.detail => names.push((c, short(title), TEXT)),
                 _ => {}
             }
             tips.push((c, Tip { sign, title, about, needs: &q.needs, item: if q.kind == Kind::Lock { None } else { q.item.as_deref() }, floor: story(q.x, q.z, q.y) }));
@@ -368,31 +300,30 @@ impl State {
         ink.multiply_opacity(ease(since(&ctx, start + 0.25, 0.35)));
         for (c, name, color) in names {
             let s = p.layout_no_wrap(name.to_owned(), medium(13.0), color).size();
-            let around = [vec2(11.0, -s.y / 2.0), vec2(-11.0 - s.x, -s.y / 2.0), vec2(-s.x / 2.0, 8.0), vec2(-s.x / 2.0, -9.0 - s.y)];
+            let around = [vec2(11.0, -s.y / 2.0), vec2(-11.0 - s.x, -s.y / 2.0), vec2(-s.x / 2.0, 8.0), vec2(-s.x / 2.0, -9.0 - s.y),
+                vec2(8.0, 6.0), vec2(8.0, -6.0 - s.y), vec2(-8.0 - s.x, 6.0), vec2(-8.0 - s.x, -6.0 - s.y)];
             if rect.contains(c) {
-                write(&ink, rect, &mut busy, c, &around, name, medium(13.0), color);
+                write(&ink, rect, &mut busy, c, &around, name, medium(13.0), color, self.detail);
             }
         }
+        // El sitio que tiene plano propio se puede pulsar.
         let pointer = r.hover_pos();
-        doors.retain(|(_, f)| rect.intersects(*f));
-        let aim = pointer.and_then(|m| doors.iter().filter(|(_, f)| f.contains(m)).min_by(|a, b| a.1.area().total_cmp(&b.1.area()))).map(|d| d.0);
-        for (i, f) in &doors {
-            let k = flip(&ctx, r.id.with(("edificio", i)), aim == Some(*i), 0.12);
-            ink.rect(*f, 2.0, ACCENT.gamma_multiply(0.22 * k), Stroke::new(1.2 + 0.8 * k, TEXT.gamma_multiply(0.45 + 0.55 * k)), StrokeKind::Outside);
-            let (name, font) = (known[*i].name, medium(13.5));
-            let s = p.layout_no_wrap(name.to_owned(), font.clone(), TEXT).size();
-            let c = f.intersect(rect).center();
-            write(&ink, rect, &mut busy, c, &[-s / 2.0, vec2(-s.x / 2.0, f.height() / 2.0 + 3.0), vec2(-s.x / 2.0, -f.height() / 2.0 - s.y - 3.0)], name, font, TEXT);
+        let door = map.detail.as_ref().filter(|_| !self.detail).map(|d| (d, Rect::from_two_pos(to(d.area[0], d.area[1]), to(d.area[2], d.area[3]))));
+        let over_door = door.is_some_and(|(_, f)| pointer.is_some_and(|m| f.contains(m)));
+        if let Some((d, f)) = door {
+            let k = flip(&ctx, r.id.with("sitio"), over_door, 0.12);
+            ink.rect(f, 3.0, ACCENT.gamma_multiply(0.2 * k), Stroke::new(1.5 + 0.7 * k, TEXT.gamma_multiply(0.7 + 0.3 * k)), StrokeKind::Outside);
+            let s = p.layout_no_wrap(d.name.clone(), medium(14.0), TEXT).size();
+            let around = [vec2(-s.x / 2.0, -f.height() / 2.0 - s.y - 3.0), vec2(-s.x / 2.0, f.height() / 2.0 + 3.0), -s / 2.0];
+            write(&ink, rect, &mut busy, f.center(), &around, &d.name, medium(14.0), TEXT, false);
         }
         if on.names {
-            // Lo que hay dentro de un edificio se lee al abrirlo.
-            let shut = |q: &Place| open.is_none() && on.buildings && known.iter().any(|b| b.holds(q.x, q.z));
-            let mut zones: Vec<&Place> = map.places.iter().filter(|q| q.kind == Kind::Name && here(q.x, q.z) && same(q.x, q.z, q.y) && !shut(q) && open.is_none_or(|b| b.name != q.name)).collect();
+            let mut zones: Vec<&Place> = map.places.iter().filter(|q| q.kind == Kind::Name && plan.shows(q.x, q.z) && same(q.x, q.z, q.y) && map.detail.as_ref().is_none_or(|d| d.name != q.name)).collect();
             zones.sort_by(|a, b| b.size.total_cmp(&a.size));
             for q in zones {
                 let font = FontId::proportional((q.size * 0.14).clamp(11.5, 15.0));
                 let s = p.layout_no_wrap(q.name.clone(), font.clone(), TEXT).size();
-                write(&ink, rect, &mut busy, to(q.x, q.z), &[-s / 2.0], &q.name, font, TEXT.gamma_multiply(0.82));
+                write(&ink, rect, &mut busy, to(q.x, q.z), &[-s / 2.0], &q.name, font, TEXT.gamma_multiply(0.82), false);
             }
         }
 
@@ -429,13 +360,13 @@ impl State {
             // Dos salidas pueden compartir sitio: se cuentan todas.
             let mut under: Vec<&(Pos2, Tip)> = tips.iter().filter(|(c, _)| c.distance(m) < 12.0).collect();
             under.truncate(4);
-            if let Some(i) = aim {
+            if let Some((d, _)) = door.filter(|_| over_door) {
                 ui.set_cursor_icon(CursorIcon::PointingHand);
                 if r.clicked() {
-                    enter = Some(i);
+                    self.pick(View::Detail);
+                } else if under.is_empty() {
+                    r.clone().on_hover_text_at_pointer(format!("Ver {} planta por planta", d.name));
                 }
-            } else if r.clicked() && hall.is_some_and(|h| !h.contains(m)) && self.inside.as_ref().is_some_and(|i| clock(&ctx) - i.since > 0.6) {
-                self.leave();
             }
             if !under.is_empty() {
                 r.on_hover_ui_at_pointer(|ui| {
@@ -447,59 +378,40 @@ impl State {
                         t.show(ui, cx);
                     }
                 });
-            } else if let Some(b) = aim.map(|i| &known[i]) {
-                r.on_hover_ui_at_pointer(|ui| {
-                    ui.label(head(b.name, 17.0));
-                    ui.label(muted("Pulsa para verlo por dentro"));
-                    match work(b) {
-                        0 => {}
-                        1 => { ui.label("1 de tus misiones pasa por aquí"); }
-                        n => { ui.label(format!("{n} de tus misiones pasan por aquí")); }
-                    }
-                });
             }
         }
-        if let Some(i) = enter && let Some(b) = known.get(i) {
-            let f = frame(b);
-            let room = (rect.size() - vec2(40.0, 40.0)).max(Vec2::splat(120.0));
-            let zoom = (room / (fit * f.size() / view.size())).min_elem();
-            let pan = -fit * zoom * ((f.center() - view.min) / view.size() - Vec2::splat(0.5));
-            let back = self.inside.as_ref().map_or((self.zoom.min(NEAR), self.pan, self.floor), |i| i.back);
-            if !b.floors.contains(&plan.floor(self.floor).rank) {
-                self.floor = 0;
-            }
-            self.inside = Some(Inside { at: i, since: clock(&ctx), zoom, back });
-            self.goal = Some((zoom, pan));
-            ctx.request_repaint();
+        let inner = |d: &Detail| now.stops.iter().filter(|s| on.goals && s.spots.iter().any(|(x, z, _)| d.plan.shows(*x, *z))).count();
+        let mut rows: Vec<(View, &str, usize)> = Vec::new();
+        if let Some(d) = &map.detail {
+            rows.extend([(View::Whole, WHOLE, 0), (View::Detail, d.name.as_str(), inner(d))]);
         }
+        if order.len() > 1 {
+            rows.extend(order.iter().map(|f| (View::Floor(*f), plan.floor(*f).name.as_str(), count(*f))));
+        }
+        self.column(ui, &rows, map.detail.is_some(), stairs);
         hot
     }
 
-    /// Vuelve al mapa, tal como estaba antes de entrar en el edificio.
-    fn leave(&mut self) {
-        if let Some(i) = self.inside.take() {
-            self.goal = Some((i.back.0, i.back.1));
-            self.floor = i.back.2;
-        }
-    }
-    /// Alejarse de un edificio es salir de él.
-    fn leave_if_far(&mut self, k: f32, zoom: f32) {
-        if k < 1.0 && self.inside.as_ref().is_some_and(|i| zoom < i.zoom * 0.6) {
-            self.leave();
-        }
-    }
-
     /// Las plantas, una encima de otra, con cuántas misiones tienes en cada una.
-    fn column(&mut self, ui: &mut Ui, plan: &Plan, levels: &[usize], count: &dyn Fn(usize) -> usize, rect: Rect) {
-        if levels.len() < 2 {
+    /// `split`: las dos primeras filas eligen el sitio y las demás, su planta.
+    fn column(&mut self, ui: &mut Ui, rows: &[(View, &str, usize)], split: bool, rect: Rect) {
+        if rows.is_empty() {
             return;
         }
-        let row = ((rect.height() - 16.0) / levels.len() as f32).clamp(20.0, 30.0);
-        let area = Rect::from_min_size(rect.min, vec2(rect.width(), row * levels.len() as f32 + 8.0));
+        let gap = if split && rows.len() > 2 { 9.0 } else { 0.0 };
+        let row = ((rect.height() - 16.0 - gap) / rows.len() as f32).clamp(20.0, 30.0);
+        let area = Rect::from_min_size(rect.min, vec2(rect.width(), row * rows.len() as f32 + 8.0 + gap));
         ui.painter().rect(area, 6.0, DEEP, Stroke::new(1.0, LINE), StrokeKind::Inside);
-        for (i, f) in levels.iter().enumerate() {
-            let (name, on, n) = (&plan.floor(*f).name, *f == self.floor, count(*f));
-            let b = Rect::from_min_size(area.min + vec2(4.0, 4.0 + i as f32 * row), vec2(area.width() - 8.0, row)).shrink2(vec2(0.0, 1.0));
+        if gap > 0.0 {
+            ui.painter().hline(area.x_range().shrink(8.0), area.top() + 8.0 + 2.0 * row, Stroke::new(1.0, LINE));
+        }
+        for (i, &(view, name, n)) in rows.iter().enumerate() {
+            let on = match view {
+                View::Whole => !self.detail,
+                View::Detail => self.detail,
+                View::Floor(f) => f == self.floor,
+            };
+            let b = Rect::from_min_size(area.min + vec2(4.0, 4.0 + i as f32 * row + if i > 1 { gap } else { 0.0 }), vec2(area.width() - 8.0, row)).shrink2(vec2(0.0, 1.0));
             let r = ui.interact(b, ui.scope_id().with(("planta", name)), Sense::click());
             r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, name));
             let over = flip(ui.ctx(), r.id.with("encima"), r.hovered(), 0.12);
@@ -513,15 +425,33 @@ impl State {
                 ui.painter().rect_filled(Rect::from_center_size(c, vec2(18.0, 17.0)), 4.0, if on { INK } else { ACCENT });
                 ui.painter().text(c, Align2::CENTER_CENTER, n.to_string(), bold(12.5), if on { ACCENT } else { INK });
             }
-            let help = match n { 0 => name.clone(), 1 => format!("{name}: 1 de tus misiones"), _ => format!("{name}: {n} de tus misiones") };
+            let help = match n {
+                0 => name.to_owned(),
+                1 => format!("{name}: 1 de tus misiones"),
+                _ => format!("{name}: {n} de tus misiones"),
+            };
             if r.on_hover_text(help).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                self.floor = *f;
+                self.pick(view);
             }
         }
     }
 
-    /// Filtros, edificios y zoom, encima del plano.
-    fn toolbar(&mut self, ui: &mut Ui, cx: &mut Ctx, known: &[Building], work: &dyn Fn(&Building) -> usize, rect: Rect) -> Option<Tool> {
+    fn pick(&mut self, view: View) {
+        let detail = match view {
+            View::Floor(f) => {
+                self.floor = f;
+                return;
+            }
+            View::Whole => false,
+            View::Detail => true,
+        };
+        if self.detail != detail {
+            (self.detail, self.floor, self.zoom, self.pan, self.goal) = (detail, 0, 1.0, Vec2::ZERO, None);
+        }
+    }
+
+    /// Filtros y zoom, encima del plano. Devuelve cuánto acercar.
+    fn toolbar(&mut self, ui: &mut Ui, cx: &mut Ctx, rect: Rect) -> Option<f32> {
         let mut out = None;
         let mut c = ui.new_child(UiBuilder::new().max_rect(rect.with_max_y(rect.top() + 30.0)).id_salt("barra").layout(Layout::right_to_left(Align::Center)));
         let ui = &mut c;
@@ -533,25 +463,10 @@ impl State {
             .frame(Frame::popup(ui.style()).fill(PANEL).stroke(Stroke::new(1.0, EDGE)).inner_margin(Margin::same(14)))
             .show(|ui| layers(ui, cx));
         for (sign, name, k) in [("+", "Acercar", 1.5), ("−", "Alejar", 1.0 / 1.5)] {
-            let r = ui.add_enabled(if k > 1.0 { self.zoom < self.inside.as_ref().map_or(NEAR, |i| i.zoom * 3.0) } else { self.zoom > 1.0 }, Button::new(sign).min_size(vec2(30.0, 28.0)));
+            let r = ui.add_enabled(if k > 1.0 { self.zoom < 8.0 } else { self.zoom > 1.0 }, Button::new(sign).min_size(vec2(30.0, 28.0)));
             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
             if r.on_hover_text(name).clicked() {
-                out = Some(Tool::Zoom(k));
-            }
-        }
-        if !known.is_empty() {
-            let now = self.inside.as_ref().map(|i| i.at);
-            ComboBox::from_id_salt("edificio").width(150.0).height(460.0).selected_text(now.map_or("Edificios", |i| known[i].name)).show_ui(ui, |ui| {
-                for (i, b) in known.iter().enumerate() {
-                    let text = match work(b) { 0 => b.name.to_owned(), n => format!("{} ({n})", b.name) };
-                    let r = ui.selectable_label(now == Some(i), text);
-                    if r.on_hover_text("Verlo por dentro. Entre paréntesis, cuántas de tus misiones pasan por él").clicked() && now != Some(i) {
-                        out = Some(Tool::Enter(i));
-                    }
-                }
-            });
-            if now.is_some() && ui.button("Volver al mapa").on_hover_text("También con Esc o alejando la vista").clicked() {
-                out = Some(Tool::Leave);
+                out = Some(k);
             }
         }
         out
@@ -661,19 +576,15 @@ fn kit(ui: &mut Ui, cx: &mut Ctx, now: &Raid) {
     });
 }
 
-enum Tool {
-    /// Cuánto acercar.
-    Zoom(f32),
-    Enter(usize),
-    Leave,
-}
-
 /// Alto de la barra que va sobre el plano.
 const BAR: f32 = 38.0;
 
 /// Parte del plano que se ve sin zoom, de 0 a 1, ampliada hasta las salidas de fuera.
 fn extent(plan: &Plan, map: &MapInfo) -> Rect {
     let mut out = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    if !plan.part.is_empty() {
+        return out;
+    }
     let limit = out.expand(0.12);
     let transits = map.places.iter().filter(|p| p.kind == Kind::Transit).map(|p| (p.x, p.z));
     for (x, z) in map.exits.iter().map(|e| (e.x, e.z)).chain(transits) {
@@ -688,10 +599,13 @@ fn extent(plan: &Plan, map: &MapInfo) -> Rect {
     out
 }
 
-/// Una llave dentro de su edificio: sin lo que ya se sabe.
+/// Una llave en el plano de su sitio: sin lo que ya se sabe.
 fn short(key: &str) -> &str {
     let key = key.strip_suffix(" key").unwrap_or(key);
-    ["Health Resort west wing ", "Health Resort east wing ", "Dorm "].iter().find_map(|p| key.strip_prefix(p)).unwrap_or(key)
+    if let Some((_, number)) = key.split_once("room ") {
+        return number;
+    }
+    ["Health Resort ", "Dorm "].iter().find_map(|p| key.strip_prefix(p)).unwrap_or(key)
 }
 
 fn side(e: &Exit) -> &'static str {
@@ -783,13 +697,17 @@ impl Tip<'_> {
     }
 }
 
-/// Escribe un nombre junto a su marca si hay hueco, con borde oscuro para que se lea.
+/// Escribe un nombre junto a su marca si hay hueco, con borde oscuro o sobre una placa para
+/// que se lea.
 #[expect(clippy::too_many_arguments, reason = "solo la usa el plano")]
-fn write(p: &Painter, rect: Rect, busy: &mut Vec<Rect>, c: Pos2, around: &[Vec2], text: &str, font: FontId, color: Color32) {
+fn write(p: &Painter, rect: Rect, busy: &mut Vec<Rect>, c: Pos2, around: &[Vec2], text: &str, font: FontId, color: Color32, plate: bool) {
     let g = p.layout_no_wrap(text.to_owned(), font, color);
     let free = around.iter().map(|d| Rect::from_min_size(c + *d, g.size()))
         .find(|b| rect.shrink(2.0).contains_rect(*b) && !busy.iter().any(|o| o.intersects(*b)));
     if let Some(b) = free {
+        if plate {
+            p.rect_filled(b.expand2(vec2(3.0, -1.0)), 3.0, DEEP);
+        }
         for d in [vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0), vec2(0.0, 1.5), vec2(0.0, -1.5)] {
             p.galley_with_override_text_color(b.min + d, g.clone(), DEEP);
         }
@@ -809,7 +727,6 @@ fn layers(ui: &mut Ui, cx: &mut Ctx) {
         (&mut on.pmc, "Salidas de PMC", open(false), "Pasa el ratón por una para ver qué pide"),
         (&mut on.scav, "Salidas de Scav", open(true), "Pasa el ratón por una para ver qué pide"),
         (&mut on.transits, "Pasos a otros mapas", Some(Sign::Transit), "Disponibles desde el minuto 1 de la raid"),
-        (&mut on.buildings, "Edificios", None, "Pulsa uno en el plano para verlo por dentro"),
         (&mut on.names, "Nombres de las zonas", None, "Al acercar el plano salen más"),
         (&mut on.locks, "Todas las cerraduras", Some(Sign::Lock), "Pasa el ratón para ver qué llave abre cada una"),
         (&mut on.switches, "Palancas y botones", Some(Sign::Switch), "Para abrir salidas o dar la luz"),
@@ -820,7 +737,6 @@ fn layers(ui: &mut Ui, cx: &mut Ctx) {
             match sign {
                 Some(s) => s.draw(ui.painter(), rect.center(), 1.0),
                 None if name == "Mis objetivos" => badge(ui.painter(), rect.center(), 1, true, 9.0),
-                None if name == "Edificios" => { ui.painter().rect_stroke(Rect::from_center_size(rect.center(), vec2(16.0, 12.0)), 2.0, Stroke::new(1.5, TEXT), StrokeKind::Inside); }
                 None => { ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Aa", medium(13.0), TEXT); }
             }
             toggle(ui, value, name).on_hover_text(help);
@@ -1050,9 +966,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_are_short_inside_their_building() {
-        assert_eq!(short("Dorm room 114 key"), "room 114");
-        assert_eq!(short("Health Resort west wing room 203 key"), "room 203");
+    fn keys_are_short_on_the_plan_of_their_site() {
+        assert_eq!(short("Dorm room 114 key"), "114");
+        assert_eq!(short("Health Resort west wing office room 112 key"), "112");
+        assert_eq!(short("Dorm overseer key"), "overseer");
         assert_eq!(short("RB-MP22 key"), "RB-MP22");
     }
 

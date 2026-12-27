@@ -4,7 +4,7 @@
 //! su subcarpeta `capturas`.
 use super::*;
 use eframe::egui::accesskit;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
 
 type H<'a> = Harness<'a, App>;
 
@@ -128,7 +128,7 @@ fn raid_tour(h: &mut H) {
     }
 
     // Con todo a la vista, en los mapas con más marcas y en los que van en losas.
-    let all = MapLayers { goals: true, pmc: true, scav: true, transits: true, names: true, locks: true, switches: true, bosses: true, buildings: true };
+    let all = MapLayers { goals: true, pmc: true, scav: true, transits: true, names: true, locks: true, switches: true, bosses: true };
     h.state_mut().apply(vec![Action::Layers(all)], &egui::Context::default());
     assert_eq!(saved().map_layers, all);
     for (name, n) in [("Reserve", "k"), ("Interchange", "l"), ("The Lab", "m"), ("The Labyrinth", "n"), ("Icebreaker", "o"), ("Ground Zero", "p"), ("Lighthouse", "q"), ("Terminal", "r"), ("End of the Line", "s")] {
@@ -147,21 +147,11 @@ fn raid_tour(h: &mut H) {
     h.get_by_role_and_label(accesskit::Role::CheckBox, "Salidas de Scav").click();
     h.run_steps(5);
     click(h, "Filtros");
-    h.get_by_role_and_label(accesskit::Role::Button, "Sótano").click();
-    shot(h, "raid-u-sotano");
     click(h, "Acercar");
     click(h, "Acercar");
     shot(h, "raid-v-cerca");
     h.state_mut().raid = Default::default();
     h.run_steps(4);
-    until(h, "plano", |a| !a.imgs.loading());
-    enter(h, "Dorms");
-    h.get_by_role_and_label(accesskit::Role::Button, "3.ª planta").click();
-    h.hover_at(pos2(1420.0, 880.0));
-    shot(h, "raid-w-dorms");
-    h.state_mut().raid = Default::default();
-    h.run_steps(4);
-
     // Marcar lo hecho en el mapa deja la misión lista para entregar, y se puede deshacer.
     let i = find(h, "The Extortionist");
     let a = h.state();
@@ -195,14 +185,6 @@ fn raid_tour(h: &mut H) {
     a.d = Derived::new(&a.cat, &a.p);
 }
 
-fn enter(h: &mut H, building: &str) {
-    h.get_by_role(accesskit::Role::ComboBox).click();
-    h.run_steps(5);
-    h.get_all_by_label_contains(building).last().unwrap().click();
-    h.run_steps(60);
-    assert!(h.query_by_label("Volver al mapa").is_some(), "no se ha abierto {building}");
-}
-
 fn ready<'a>() -> H<'a> {
     assert!(std::env::var_os("TRACKTARKOV_DIR").is_some(), "define TRACKTARKOV_DIR para no tocar el progreso real");
     let mut h = Harness::builder().with_size([1440.0, 900.0]).wgpu().build_eframe(|cc| App::new(&cc.egui_ctx));
@@ -216,117 +198,64 @@ fn ready<'a>() -> H<'a> {
     h
 }
 
-/// La tabla de edificios y los datos cuadran, y todas las plantas tienen imagen.
-#[test]
-#[ignore = "usa la red y la GPU"]
-fn interiors() {
-    let h = &mut ready();
-    let atlas = h.state().cat.atlas.clone();
-    let mut keys = Vec::new();
-    for name in crate::buildings::MAPS {
-        let plan = atlas.iter().find(|m| m.name == name).and_then(|m| m.plan.as_ref()).unwrap_or_else(|| panic!("falta {name}"));
-        for b in crate::buildings::of(name) {
-            for f in plan.stack().into_iter().filter(|f| *f == 0 || b.floors.contains(&plan.floor(*f).rank)) {
-                keys.push((format!("{name}, {}, {}", b.name, plan.floor(f).name), plan.close_up(f, &b.area).unwrap().key));
-            }
-            for rank in b.floors {
-                assert!(plan.floors.iter().any(|f| f.rank == *rank), "{name}: {} no tiene la planta {rank}", b.name);
-            }
-        }
-    }
-    for some in keys.chunks(24) {
-        for (_, k) in some {
-            let _ = h.state_mut().imgs.get(k);
-        }
-        for _ in 0..1200 {
-            let a = h.state_mut();
-            let ctx = egui::Context::default();
-            a.imgs.poll(&ctx);
-            if !a.imgs.loading() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        for (what, k) in some {
-            assert!(h.state().imgs.is_ready(k), "sin imagen: {what} ({k})");
-        }
-        h.state_mut().imgs.keep_plans(&[]);
-    }
-    println!("{} plantas de edificios con imagen", keys.len());
-}
-
 #[test]
 #[ignore = "usa la red y la GPU"]
 fn raid() {
     raid_tour(&mut ready());
 }
 
-/// Plantas de los mapas y edificios por dentro.
+/// Plantas de los mapas y planos del Resort y los Dorms.
 #[test]
 #[ignore = "usa la red y la GPU"]
 fn floors() {
     let h = &mut ready();
     let go = |h: &mut H, map: &str| {
-        h.state_mut().apply(vec![Action::Map(map.into())], &egui::Context::default());
-        h.run_steps(10);
+        h.state_mut().apply(vec![Action::Map(map.into()), Action::Layers(MapLayers { scav: true, locks: true, ..Default::default() })], &egui::Context::default());
+        until(h, "plano", |a| !a.imgs.loading());
+        h.run_steps(5);
+    };
+    let press = |h: &mut H, name: &str, file: &str| {
+        h.get_by_role_and_label(accesskit::Role::Button, name).click();
+        h.run_steps(8);
+        shot(h, file);
     };
     go(h, "Reserve");
     shot(h, "p-reserve");
-    for (floor, n) in [("3.ª planta", "3"), ("Búnkeres", "b")] {
-        h.get_by_role_and_label(accesskit::Role::Button, floor).click();
-        shot(h, &format!("p-reserve-{n}"));
-    }
-    enter(h, "White Knight");
-    shot(h, "p-reserve-caballo-b");
-    h.get_by_role_and_label(accesskit::Role::Button, "2.ª planta").click();
-    shot(h, "p-reserve-caballo-2");
-    // Al salir, el mapa vuelve a la planta en la que estaba.
-    h.key_press(egui::Key::Escape);
-    h.run_steps(60);
-    assert!(h.query_by_label("Volver al mapa").is_none());
-    shot(h, "p-reserve-salir");
-    for (map, building, floor, n) in [
-        ("Customs", "Dorms", "3.ª planta", "dorms"), ("Interchange", "ULTRA Mall", "1.ª (garaje)", "mall"), ("Factory", "Office", "2.ª planta", "oficinas"),
-        ("Shoreline", "West Wing", "2.ª planta", "oeste"), ("Streets of Tarkov", "Pinewood", "2.ª planta", "pinewood"), ("Ground Zero", "TerraGroup", "2.ª planta", "terra"),
-    ] {
-        go(h, map);
-        shot(h, &format!("p-{n}-mapa"));
-        enter(h, building);
-        shot(h, &format!("p-{n}-1"));
-        h.get_by_role_and_label(accesskit::Role::Button, floor).click();
-        shot(h, &format!("p-{n}-2"));
-        click(h, "Volver al mapa");
-        h.run_steps(40);
-    }
-    // Un clic en el plano abre el edificio y otro fuera de él lo cierra.
-    go(h, "Factory");
-    until(h, "plano", |a| !a.imgs.loading());
-    h.run_steps(5);
+    press(h, "Búnkeres", "p-reserve-bunkeres");
     let tap = |h: &mut H, x: f32, y: f32| {
         h.hover_at(pos2(x, y));
         h.run_steps(2);
         h.drag_at(pos2(x, y));
         h.step();
         h.drop_at(pos2(x, y));
-        h.run_steps(30);
+        h.run_steps(12);
     };
-    tap(h, 538.0, 419.0);
-    assert!(h.query_by_label("Volver al mapa").is_some(), "pulsar Office Building tiene que abrirlo");
-    tap(h, 690.0, 500.0);
-    assert!(h.query_by_label("Volver al mapa").is_some(), "pulsar dentro no lo cierra");
-    tap(h, 980.0, 600.0);
-    assert!(h.query_by_label("Volver al mapa").is_none(), "pulsar fuera lo cierra");
-    // Alejarse también.
-    go(h, "Customs");
-    shot(h, "p-customs");
-    enter(h, "Dorms");
-    for _ in 0..3 {
-        if h.query_by_label("Volver al mapa").is_some() {
-            click(h, "Alejar");
-            h.run_steps(40);
-        }
+    let on = |h: &H, name: &str| h.get_by_role_and_label(accesskit::Role::Button, name).accesskit_node().toggled() == Some(accesskit::Toggled::True);
+    assert!(on(h, "Búnkeres") && !on(h, "Superficie"));
+
+    for (map, floor, n) in [("Interchange", "1.ª (garaje)", "interchange"), ("Factory", "Túneles", "factory"), ("The Lab", "Sótano", "lab"), ("Icebreaker", "Bridge (8)", "icebreaker")] {
+        go(h, map);
+        press(h, floor, &format!("p-{n}"));
     }
-    assert!(h.query_by_label("Volver al mapa").is_none(), "alejarse tiene que salir del edificio");
+    // El Resort y Dorms tienen plano propio; se llega con el botón o pulsándolos en el mapa.
+    for (map, site, floors) in [("Shoreline", "Resort", &["Sótano", "1.ª planta", "2.ª planta", "3.ª planta"][..]), ("Customs", "Dorms", &["1.ª planta", "2.ª planta", "3.ª planta"])] {
+        go(h, map);
+        shot(h, &format!("p-{site}-0"));
+        press(h, site, &format!("p-{site}"));
+        for (i, floor) in floors.iter().enumerate() {
+            press(h, floor, &format!("p-{site}-{}", i + 1));
+        }
+        press(h, "Mapa entero", &format!("p-{site}-fuera"));
+        assert!(on(h, "Mapa entero") && h.query_by_label("3.ª planta").is_none());
+    }
+    // El recuadro del mapa también lo abre.
+    go(h, "Customs");
+    tap(h, 671.0, 620.0);
+    assert!(on(h, "Dorms") && on(h, "1.ª planta"));
+    for map in ["Streets of Tarkov", "Ground Zero", "Woods"] {
+        go(h, map);
+        assert!(h.query_by_label("1.ª planta").is_none(), "{map} no lleva plantas");
+    }
 }
 
 /// El juego apunta en sus registros una misión empezada, otra terminada y una raid.

@@ -93,8 +93,9 @@ Esquinas poco redondas y casillas cuadradas. En el plano, un número relleno es 
 - **Objeto (`slot`):** icono, cantidad, botones y nombre. Si falta, la cantidad va en oro; si está, el icono se apaga y lleva una marca verde. La cantidad se puede pulsar para escribirla.
 - **Icono de objeto (`items::tile`):** cuadrado con lo que falta abajo a la derecha y para qué es arriba a la izquierda (`mark`: hoja para misiones, casa para hideout). Una marca azul junto al número indica encontrado en raid. Al pulsarlo se abre su ficha; el nombre no se ve antes.
 - **Plano del hideout (`hideout.rs`):** habitaciones con paredes, puertas y pasillos. Hondo si no está construido, ficha si lo está, borde claro el elegido. Una flecha clara indica que se puede subir ya.
-- **Plantas (`raid.rs`, `column`):** una columna de botones sobre el plano, con la más alta arriba. El número es cuántas de tus misiones pasan por esa planta. Al elegir una, las marcas de las demás se apagan.
-- **Edificio (`buildings.rs`):** contorno y nombre en el plano. Al pulsarlo se acerca, lo de alrededor se apaga y dentro se ven sus plantas, sus cerraduras con el nombre y sus objetivos. Se sale con el botón, con Esc, pulsando fuera o alejando la vista.
+- **Plantas (`raid.rs`, `column`):** una columna de botones entre la lista de mapas y el plano, con la más alta arriba. El número es cuántas de tus misiones pasan por esa planta. Al elegir una, las marcas de las demás se apagan. Solo en los mapas donde cambia algo importante.
+- **Plano de un sitio (Resort y Dorms):** un recuadro con su nombre en el mapa; al pulsarlo, el mismo dibujo de cerca, con la planta elegida en claro y lo demás apagado. Las cerraduras llevan su número sobre una placa oscura. Las primeras filas de la columna eligen mapa o sitio y las demás, la planta.
+- **Nada de fotos en los planos:** lo que solo está en imágenes se dibuja como suelo y paredes (`images.rs`, `draw`).
 - **Fila (`row_fill`):** línea fina al pie; relleno al pasar el ratón o elegirla.
 - **Casilla (`check`):** marca algo como hecho con un clic. Siempre sale el aviso con Deshacer.
 - **Contador (`stepper`, `sign`):** menos, cantidad y más.

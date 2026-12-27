@@ -171,6 +171,18 @@ pub struct MapInfo {
     #[serde(default)]
     pub places: Vec<Place>,
     pub plan: Option<Plan>,
+    /// El sitio que tiene su propio plano, con más detalle.
+    #[serde(default)]
+    pub detail: Option<Detail>,
+}
+
+/// Una parte de un mapa con muchas habitaciones, como el Resort de Shoreline.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Detail {
+    pub name: String,
+    /// Dos esquinas opuestas: x, z, x, z.
+    pub area: [f32; 4],
+    pub plan: Plan,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -240,17 +252,15 @@ pub struct MapLayers {
     pub locks: bool,
     pub switches: bool,
     pub bosses: bool,
-    /// Edificios que se pueden abrir.
-    pub buildings: bool,
 }
 
 impl MapLayers {
-    pub const NONE: Self = Self { buildings: false, goals: false, pmc: false, scav: false, transits: false, names: false, locks: false, switches: false, bosses: false };
+    pub const NONE: Self = Self { goals: false, pmc: false, scav: false, transits: false, names: false, locks: false, switches: false, bosses: false };
 }
 
 impl Default for MapLayers {
     fn default() -> Self {
-        Self { buildings: true, goals: true, pmc: true, scav: false, transits: true, names: true, locks: false, switches: false, bosses: false }
+        Self { goals: true, pmc: true, scav: false, transits: true, names: true, locks: false, switches: false, bosses: false }
     }
 }
 
@@ -268,9 +278,12 @@ pub struct Plan {
     /// Las demás.
     #[serde(default, rename = "levels")]
     pub floors: Vec<Floor>,
-    /// Cómo se sitúan las losas, si las hay: escala y margen de cada eje, lado y detalle máximo.
+    /// Cómo se sitúan las losas, si las hay: escala y margen de cada eje, y lado.
     #[serde(default)]
     pub grid: Option<TileGrid>,
+    /// Trozo del dibujo que enseña, de 0 a 1: izquierda, arriba, derecha y abajo. Vacío, entero.
+    #[serde(default)]
+    pub part: String,
 }
 
 /// Una planta de un mapa.
@@ -279,7 +292,7 @@ pub struct Floor {
     pub name: String,
     /// Capa del dibujo vectorial. Con un guion delante, la capa que se quita.
     pub layer: String,
-    /// Dirección de sus losas: una imagen con el interior de los edificios.
+    /// Dirección de sus losas, si no está en el dibujo.
     pub tiles: String,
     /// 1 es la baja, 2 la que está encima y -1 el sótano.
     pub rank: i32,
@@ -299,7 +312,6 @@ pub struct Zone {
 pub struct TileGrid {
     pub scale: [f32; 4],
     pub side: f32,
-    pub zoom: u32,
 }
 
 impl TileGrid {
@@ -318,7 +330,7 @@ impl TileGrid {
     }
 }
 
-/// Un trozo del plano con más detalle: la clave de su imagen y su sitio, de 0 a 1 en cada eje.
+/// Una imagen que va encima del plano: su clave y su sitio, de 0 a 1 en cada eje.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Patch {
     pub key: String,
@@ -330,15 +342,17 @@ pub struct Patch {
 pub const PLAN: &str = "plano:";
 /// Prefijo de los planos en losas: `losas:<x0>,<y0>,<x1>,<y1>:<url>`.
 pub const TILES: &str = "losas:";
-/// Prefijo de los interiores, con sus colores: `interior:<detalle>,<x0>,<y0>,<x1>,<y1>:<url>`.
-pub const INSIDE: &str = "interior:";
+/// Prefijo de las salas dibujadas a partir de losas: `salas:<x0>,<y0>,<x1>,<y1>:<url>`.
+pub const ROOMS: &str = "salas:";
+/// Su detalle: 6 puntos por metro en Reserve, lo justo para que se vean las paredes.
+pub const ROOMS_ZOOM: u32 = 4;
 /// Detalle de las losas del plano entero: 8 por 8 lo cubren todo.
 pub const TILE_ZOOM: u32 = 3;
 
 impl Plan {
     pub fn new(key: String, rotation: f32, a: (f32, f32), b: (f32, f32)) -> Self {
         let (p, q) = (turn(rotation, a), turn(rotation, b));
-        Self { key, rotation, min: (p.0.min(q.0), p.1.min(q.1)), max: (p.0.max(q.0), p.1.max(q.1)), main: Floor::default(), floors: Vec::new(), grid: None }
+        Self { key, rotation, min: (p.0.min(q.0), p.1.min(q.1)), max: (p.0.max(q.0), p.1.max(q.1)), main: Floor::default(), floors: Vec::new(), grid: None, part: String::new() }
     }
     /// Posición en el dibujo, de 0 a 1 en cada eje.
     pub fn place(&self, x: f32, z: f32) -> (f32, f32) {
@@ -349,49 +363,47 @@ impl Plan {
     }
     /// Clave de la imagen de una planta; 0 es la principal.
     pub fn image(&self, floor: usize) -> String {
+        let f = self.floor(floor);
+        if !self.part.is_empty() {
+            return format!("{}:{}:{}", self.key, f.layer, self.part);
+        }
         if floor == 0 {
             return self.key.clone();
         }
-        let f = self.floor(floor);
         match self.key.strip_prefix(TILES).and_then(|k| k.split_once(':')) {
             Some((range, _)) => format!("{TILES}{range}:{}", f.tiles),
             None if f.layer.is_empty() => self.key.clone(),
             None => format!("{}:{}", self.key, f.layer),
         }
     }
+    /// El plano de una zona, a partir del dibujo de todo el mapa.
+    pub fn zoomed(&self, area: &[f32; 4], main: Floor, floors: Vec<Floor>) -> Self {
+        let (a, b) = ((area[0], area[1]), (area[2], area[3]));
+        let near = Self::new(self.key.clone(), self.rotation, a, b);
+        let ((x0, y0), (x1, y1)) = (self.share(near.min), self.share(near.max));
+        Self { main, floors, part: format!("{x0:.5},{y0:.5},{x1:.5},{y1:.5}"), ..near }
+    }
+    /// Si el plano enseña este punto. Los de un mapa entero también señalan lo que queda fuera.
+    pub fn shows(&self, x: f32, z: f32) -> bool {
+        let (u, v) = self.place(x, z);
+        self.part.is_empty() || ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v))
+    }
     pub fn floor(&self, floor: usize) -> &Floor {
         floor.checked_sub(1).and_then(|i| self.floors.get(i)).unwrap_or(&self.main)
     }
-    /// Una planta que no está en el dibujo: sus losas van encima.
+    /// Una planta que no está en el dibujo: sus salas van encima del plano apagado.
     pub fn overlay(&self, floor: usize) -> Option<Patch> {
         let f = self.floor(floor);
-        let missing = floor > 0 && self.key.starts_with(PLAN) && f.layer.is_empty() && !f.tiles.is_empty();
-        missing.then(|| self.tiles(&f.tiles, TILE_ZOOM, self.min, self.max)).flatten()
-    }
-    /// Un recuadro del mapa por dentro, con el mayor detalle que hay.
-    pub fn close_up(&self, floor: usize, area: &[f32; 4]) -> Option<Patch> {
-        let (p, q) = (turn(self.rotation, (area[0], area[1])), turn(self.rotation, (area[2], area[3])));
-        let (min, max) = ((p.0.min(q.0), p.1.min(q.1)), (p.0.max(q.0), p.1.max(q.1)));
-        let f = self.floor(floor);
-        if let Some(g) = self.grid.filter(|_| !f.tiles.is_empty()) {
-            // Hasta 2048 puntos de lado: más no se aprecia.
-            let small = |z: &u32| {
-                let ([x0, y0, x1, y1], ..) = g.cover(*z, min, max);
-                (x1 - x0).max(y1 - y0) <= 8
-            };
-            return self.tiles(&f.tiles, (TILE_ZOOM..=g.zoom).rev().find(small).unwrap_or(TILE_ZOOM), min, max);
+        if floor == 0 || !self.key.starts_with(PLAN) || f.tiles.is_empty() {
+            return None;
         }
-        let ((a, b), (c, d)) = (self.share(min), self.share(max));
-        self.key.starts_with(PLAN).then(|| Patch { key: format!("{}:{}:{a:.4},{b:.4},{c:.4},{d:.4}", self.key, f.layer), min: (a, b), max: (c, d) })
-    }
-    fn tiles(&self, url: &str, zoom: u32, min: (f32, f32), max: (f32, f32)) -> Option<Patch> {
-        let ([x0, y0, x1, y1], from, to) = self.grid?.cover(zoom, min, max);
-        (x1 > x0 && y1 > y0).then(|| Patch { key: format!("{INSIDE}{zoom},{x0},{y0},{x1},{y1}:{url}"), min: self.share(from), max: self.share(to) })
+        let ([x0, y0, x1, y1], from, to) = self.grid?.cover(ROOMS_ZOOM, self.min, self.max);
+        (x1 > x0 && y1 > y0).then(|| Patch { key: format!("{ROOMS}{x0},{y0},{x1},{y1}:{}", f.tiles), min: self.share(from), max: self.share(to) })
     }
     /// En qué planta está un punto. `None` si los datos no bastan para asegurarlo.
     pub fn level(&self, x: f32, z: f32, y: Option<f32>) -> Option<usize> {
         let y = y?;
-        let on = |f: &Floor| f.zones.iter().any(|q| y >= q.low && y < q.high && q.area.is_none_or(|a| crate::buildings::inside(&a, x, z, 0.5)));
+        let on = |f: &Floor| f.zones.iter().any(|q| y >= q.low && y < q.high && q.area.is_none_or(|a| inside(&a, x, z)));
         match self.floors.iter().position(on) {
             Some(i) => Some(i + 1),
             None => self.floors.iter().all(|f| !f.zones.is_empty()).then_some(0),
@@ -407,6 +419,12 @@ impl Plan {
     pub fn ratio(&self) -> f32 {
         (self.max.0 - self.min.0) / (self.max.1 - self.min.1)
     }
+}
+
+/// `a`: dos esquinas opuestas, con medio metro de margen.
+fn inside(a: &[f32; 4], x: f32, z: f32) -> bool {
+    let within = |v: f32, p: f32, q: f32| v >= p.min(q) - 0.5 && v <= p.max(q) + 0.5;
+    within(x, a[0], a[2]) && within(z, a[1], a[3])
 }
 
 pub fn turn(degrees: f32, (x, z): (f32, f32)) -> (f32, f32) {
