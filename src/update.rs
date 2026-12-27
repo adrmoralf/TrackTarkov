@@ -65,7 +65,7 @@ pub fn check(ctx: eframe::egui::Context) -> Receiver<Msg> {
         if let Ok(exe) = std::env::current_exe() {
             tidy(&exe);
         }
-        let _ = tx.send(look().map_or_else(Msg::Failed, Msg::Checked));
+        let _ = tx.send(look(current()).map_or_else(Msg::Failed, Msg::Checked));
         ctx.request_repaint();
     });
     rx
@@ -90,7 +90,7 @@ pub fn install(ctx: eframe::egui::Context, r: Release) -> Receiver<Msg> {
     rx
 }
 
-fn look() -> Result<Option<Release>, String> {
+fn look(now: Version) -> Result<Option<Release>, String> {
     let mut res = agent().get(LATEST).header("accept", "application/vnd.github+json").call()
         .map_err(|e| format!("GitHub no responde: {e}"))?;
     match res.status().as_u16() {
@@ -100,7 +100,7 @@ fn look() -> Result<Option<Release>, String> {
         n => return Err(format!("GitHub ha respondido con el error {n}")),
     }
     let body = res.body_mut().with_config().limit(2 << 20).read_to_vec().map_err(|e| format!("Respuesta de GitHub incompleta: {e}"))?;
-    read(&body, current())
+    read(&body, now)
 }
 
 /// Saca la versión de la respuesta de GitHub. Nunca ofrece una igual o anterior.
@@ -217,6 +217,23 @@ mod tests {
             assert!(read(&answer(tag, url, sum), [0, 1, 0]).is_err(), "{tag} {url} {sum}");
         }
         assert!(read(b"<html>", [0, 1, 0]).is_err());
+    }
+
+    /// Con la versión publicada de verdad: buscarla, bajarla, comprobarla y ponerla.
+    #[test]
+    #[ignore = "usa la red"]
+    fn published_version_installs() {
+        let r = look([0, 0, 0]).unwrap().expect("no hay ninguna versión publicada");
+        assert_eq!(look(r.version), Ok(None));
+        let bytes = fetch(&r, &|_| {}).unwrap();
+        let dir = std::env::temp_dir().join(format!("tracktarkov-publicada-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(ASSET);
+        fs::write(&exe, "vieja").unwrap();
+        swap(&exe, &bytes).unwrap();
+        assert!(fs::read(&exe).unwrap() == bytes);
+        println!("versión {} instalada, {} bytes", show(r.version), bytes.len());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

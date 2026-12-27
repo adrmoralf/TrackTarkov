@@ -96,6 +96,7 @@ $env:TRACKTARKOV_DIR = "$env:TEMP\tktest"
 cargo test live -- --ignored
 cargo test tour -- --ignored
 cargo test motion -- --ignored
+cargo test published -- --ignored
 ```
 
 `tour` recorre la interfaz sin abrir ventanas y deja capturas en `capturas`. `motion` deja fotogramas de las animaciones en `animaciones`.
