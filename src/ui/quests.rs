@@ -7,6 +7,8 @@ use eframe::egui::*;
 enum Show {
     #[default]
     Available,
+    /// Aceptadas en el juego.
+    Active,
     Locked,
     Done,
     All,
@@ -118,7 +120,11 @@ impl State {
     fn list(&mut self, ui: &mut Ui, cx: &mut Ctx) {
         ui.add(TextEdit::singleline(&mut self.search).hint_text("Buscar misión, objetivo u objeto").desired_width(f32::INFINITY));
         ui.horizontal_wrapped(|ui| {
-            for (v, n) in [(Show::Available, "Disponibles"), (Show::Locked, "Bloqueadas"), (Show::Done, "Completadas"), (Show::All, "Todas")] {
+            for (v, n) in [(Show::Available, "Disponibles"), (Show::Active, "En curso"), (Show::Locked, "Bloqueadas"), (Show::Done, "Hechas"), (Show::All, "Todas")] {
+                // Solo se sabe con el marcado automático.
+                if v == Show::Active && !cx.p.auto.on && self.show != v {
+                    continue;
+                }
                 ui.selectable_value(&mut self.show, v, n);
             }
         });
@@ -144,6 +150,7 @@ impl State {
             cx.d.visible[i]
                 && match self.show {
                     Show::Available => *s == Status::Available,
+                    Show::Active => *s == Status::Available && cx.p.auto.active.contains(&t.id),
                     Show::Locked => matches!(s, Status::Locked(_)),
                     Show::Done => matches!(s, Status::Done | Status::Failed),
                     Show::All => true,
@@ -224,6 +231,9 @@ impl State {
             if t.kappa {
                 tag(ui, "Kappa", ICE);
             }
+            if *s == Status::Available && cx.p.auto.active.contains(&t.id) {
+                tag(ui, "En curso", TEXT);
+            }
             ui.add(Label::new(RichText::new(&t.name.en).font(medium(16.0)).color(color)).truncate());
         });
         let info = match s {
@@ -267,6 +277,12 @@ impl State {
             }
             if t.kappa {
                 tag(ui, "Necesaria para Kappa", ICE);
+            }
+            if *s == Status::Available && cx.p.auto.on {
+                match cx.p.auto.active.contains(&t.id) {
+                    true => tag(ui, "En curso", TEXT),
+                    false => tag(ui, "Sin aceptar en el juego", AMBER),
+                };
             }
         });
         ui.add_space(4.0);

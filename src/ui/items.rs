@@ -1,6 +1,6 @@
 //! Objetos y llaves que faltan para misiones y hideout, solo con su icono y la cantidad.
-use super::{Action, Ctx, quests::thousands, theme::*};
-use crate::{model::*, progress::*};
+use super::{Action, Ctx, hideout::duration, quests::thousands, theme::*};
+use crate::{market::{self, Offer, Way}, model::*, progress::*};
 use eframe::egui::*;
 
 pub struct State {
@@ -70,6 +70,12 @@ impl State {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 tick(ui.painter(), rect.center(), 0.9, ICE);
                 ui.label(muted("Encontrado en raid"));
+                let (sum, known, all) = bill(cx, &list);
+                if known > 0 {
+                    ui.add_space(10.0);
+                    ui.label(muted(format!("Comprar {known} de los {all} que no tienen que ser de raid: unos {} ₽", short(sum))))
+                        .on_hover_text("Solo cuenta los que tienen precio en el mercado o en un comerciante. Precios de temporada, de tarkov.dev");
+                }
             });
             if self.filter.hideout && cx.p.refs_builders && missing_costs(cx) > 0 {
                 ui.label(RichText::new(format!(
@@ -191,6 +197,120 @@ pub fn tile(ui: &mut Ui, cx: &mut Ctx, n: &Need, place: &str) -> bool {
     popup.width(310.0).frame(frame).show(|ui| details(ui, cx, n, &name)).is_some()
 }
 
+/// Rublos para comprar lo que falta, cuántos objetos tienen precio y cuántos se podrían comprar.
+fn bill(cx: &Ctx, list: &[(Need, bool)]) -> (u32, usize, usize) {
+    let (mut sum, mut known, mut all) = (0.0, 0, 0);
+    for (n, _) in list.iter().filter(|(n, ready)| !ready && !n.items.iter().any(|i| is_money(i))) {
+        let (_, other) = n.missing(n.stock(cx.p));
+        if other == 0 {
+            continue;
+        }
+        all += 1;
+        if let Some(each) = n.items.iter().filter_map(|i| market::price(cx.cat, cx.p, i)).min_by(f64::total_cmp) {
+            sum += each * f64::from(other);
+            known += 1;
+        }
+    }
+    (sum as u32, known, all)
+}
+
+/// Formas que se enseñan; el resto casi nunca interesa.
+const WAYS: usize = 5;
+
+/// Dónde comprar, cambiar o fabricar lo que falta.
+fn ways(ui: &mut Ui, cx: &mut Ctx, n: &Need) {
+    let (fir, other) = n.missing(n.stock(cx.p));
+    if fir + other == 0 || n.items.iter().any(|i| is_money(i)) {
+        return;
+    }
+    let (cat, p) = (cx.cat, cx.p);
+    let mut list: Vec<(&String, Offer)> = n.items.iter().flat_map(|i| market::offers(cat, p, i).into_iter().map(move |o| (i, o)))
+        .filter(|(_, o)| other > 0 || o.counts_as_found()).collect();
+    list.sort_by(|a, b| market::rank(&a.1).partial_cmp(&market::rank(&b.1)).unwrap_or(std::cmp::Ordering::Equal));
+    ui.add_space(4.0);
+    ui.label(RichText::new("Cómo conseguirlo").font(medium(15.5)));
+    if fir > 0 {
+        let text = if other > 0 { "Para los que piden encontrado en raid solo vale buscarlos o fabricarlos." } else { "Pide encontrado en raid: hay que buscarlo o fabricarlo." };
+        ui.add(Label::new(muted(text)).wrap());
+    }
+    if list.is_empty() {
+        if other > 0 {
+            ui.label(muted("Sin ofertas conocidas: búscalo en raid."));
+        } else {
+            ui.label(muted("No se puede fabricar."));
+        }
+        return;
+    }
+    let more = list.len().saturating_sub(WAYS);
+    for (k, (item, o)) in list.into_iter().take(WAYS).enumerate() {
+        let open = o.lacks.is_empty();
+        let mut name = match o.way {
+            Way::Flea => "Mercado".to_owned(),
+            Way::Shop(s) => format!("{} NL{}", cat.trader_name(&s.trader), s.ll),
+            Way::Make(r) => match &r.make {
+                Make::Craft { station, level, seconds } => {
+                    let place = cat.stations.iter().find(|s| s.id == *station).map_or("Hideout", |s| s.name.en.as_str());
+                    format!("Fabricar en {place} {level}, {}", duration(*seconds))
+                }
+                Make::Barter { trader, ll } => format!("Cambiar con {} NL{ll}", cat.trader_name(trader)),
+            },
+        };
+        if n.items.len() > 1 {
+            name = format!("{}: {name}", cat.item_name(item));
+        }
+        let price = match o.way {
+            Way::Flea => Some(coins(cat.items.get(item).map_or(0, |i| i.flea), &cat.flea_currency)),
+            Way::Shop(s) => Some(coins(s.price, &s.currency)),
+            Way::Make(_) => o.each.map(|e| format!("≈ {}", coins(e.round() as u32, "RUB"))),
+        };
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(price) = price {
+                    // El primero que ya se puede usar es el más barato.
+                    let color = if k == 0 && open { GREEN } else if open { TEXT } else { MUTED };
+                    let r = ui.label(RichText::new(price).font(medium(14.5)).color(color));
+                    if let Some(each) = o.each {
+                        let all = fir + other;
+                        r.on_hover_text(format!("{all} × {} = {} ₽", coins(each.round() as u32, "RUB"), thousands((each * f64::from(all)).round() as u32)));
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(RichText::new(&name).size(15.0).color(if open { TEXT } else { MUTED })).truncate());
+                });
+            });
+        });
+        if let Way::Make(r) = o.way {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for part in &r.needs {
+                    let hint = format!("{} × {}{}", part.count, cat.item_name(&part.item), if part.tool { " (no se gasta)" } else { "" });
+                    icon(ui, cx.imgs, cat.item_icon(&part.item), 26.0).on_hover_text(&hint);
+                    ui.label(muted(if part.tool { "no se gasta".to_owned() } else { format!("×{}", thousands(part.count)) })).on_hover_text(hint);
+                    ui.add_space(4.0);
+                }
+                if r.count > 1 {
+                    ui.label(muted(format!("da {}", thousands(r.count))));
+                }
+            });
+        }
+        if !open {
+            ui.add(Label::new(muted(format!("Falta {}", o.lacks.join(" y ")))).wrap());
+        }
+    }
+    if more > 0 {
+        ui.label(muted(if more == 1 { "y otra forma más".into() } else { format!("y {more} formas más") }));
+    }
+}
+
+fn coins(n: u32, currency: &str) -> String {
+    let sign = match currency {
+        "EUR" => "€",
+        "USD" => "$",
+        _ => "₽",
+    };
+    format!("{} {sign}", thousands(n))
+}
+
 fn details(ui: &mut Ui, cx: &mut Ctx, n: &Need, name: &str) {
     ui.set_width(310.0);
     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -219,7 +339,8 @@ fn details(ui: &mut Ui, cx: &mut Ctx, n: &Need, name: &str) {
     }
     if !n.sources.is_empty() {
         ui.add_space(2.0);
-        ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+        // Sin el mínimo, se queda con la altura del primer fotograma y sobra una barra.
+        ScrollArea::vertical().max_height(340.0).min_scrolled_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 22.0;
             for s in &n.sources {
                 ui.horizontal(|ui| {
@@ -247,7 +368,10 @@ fn details(ui: &mut Ui, cx: &mut Ctx, n: &Need, name: &str) {
                     }
                 });
             }
+            ways(ui, cx, n);
         });
+    } else {
+        ways(ui, cx, n);
     }
 }
 

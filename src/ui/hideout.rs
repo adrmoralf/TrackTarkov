@@ -339,7 +339,7 @@ fn level(ui: &mut Ui, cx: &mut Ctx, i: usize, s: &Station, l: &StationLevel, nex
     });
 }
 
-fn duration(s: u64) -> String {
+pub fn duration(s: u64) -> String {
     match (s / 3600, s % 3600 / 60) {
         (0, 0) => "Inmediato".into(),
         (0, m) => format!("{m} min"),

@@ -3,7 +3,7 @@ use crate::{model::*, tarkovdev::Res};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
 const API: &str = "https://escapefromtarkov.fandom.com/api.php";
@@ -215,8 +215,10 @@ impl Wiki {
     }
 
     /// La wiki decide qué misiones están vigentes: retira las históricas y añade
-    /// las que tarkov.dev no tiene, incluidas las de temporada.
-    pub fn merge(&self, cat: &mut Catalog, items: &HashMap<String, Item>) {
+    /// las que tarkov.dev no tiene, incluidas las de temporada. La lista de la wiki también
+    /// trae las del modo normal que no están en temporada (`absent`): esas no se añaden.
+    pub fn merge(&self, cat: &mut Catalog, items: &HashMap<String, Item>, absent: &HashSet<String>) {
+        let absent: HashSet<&str> = absent.iter().map(|t| self.real(t)).collect();
         let ids: HashMap<String, String> = items.iter().map(|(id, i)| (fold(&i.name.en), id.clone())).collect();
         for m in &mut cat.atlas {
             if let Some(p) = self.page(&m.name) {
@@ -235,7 +237,8 @@ impl Wiki {
             cat.tasks.iter().map(|t| (self.real(&t.wiki_title).to_owned(), t.id.clone())).collect();
         let mut extra: Vec<&str> = Vec::new();
         for title in listed.iter().copied().chain(self.seasonal.iter().map(String::as_str)) {
-            if known.contains_key(title) || extra.contains(&title) || !self.pages.contains_key(title) {
+            let out = absent.contains(title) && !self.seasonal.iter().any(|s| s == title);
+            if known.contains_key(title) || extra.contains(&title) || !self.pages.contains_key(title) || out {
                 continue;
             }
             // "Immunity (quest)" es la misión que tarkov.dev enlaza como "Immunity".
@@ -554,8 +557,18 @@ fn parse_quest(
         });
     }
     let giver = infobox(text, "given by").map(|g| plain(&g)).unwrap_or_default();
-    let rewards = section(text, "Rewards").unwrap_or_default().lines()
+    let rewards: Vec<String> = section(text, "Rewards").unwrap_or_default().lines()
         .filter(|l| l.starts_with('*')).map(|l| plain(l.trim_start_matches('*'))).filter(|l| !l.is_empty()).collect();
+    // "2× Salewa first aid kit", "x2 Salewa first aid kit".
+    let mut gift: BTreeMap<String, u32> = BTreeMap::new();
+    for l in &rewards {
+        let Some(c) = re!(r"^(?:(\d[\d,]*)\s*[x×]|[x×]\s*(\d[\d,]*))\s+(.+)$").captures(l) else { continue };
+        let n = c.get(1).or(c.get(2)).and_then(|n| n.as_str().replace(',', "").parse().ok()).unwrap_or(1);
+        let id = items.get(&fold(&c[3])).map_or_else(|| format!("{UNREAD}{}", &c[3]), |i| i.to_string());
+        if !is_money(&id) {
+            *gift.entry(id).or_default() += n;
+        }
+    }
     Task {
         id: format!("{ID_PREFIX}{title}"),
         name: Text::same(title),
@@ -566,6 +579,7 @@ fn parse_quest(
         prestige: title.contains("(Prestige"),
         objectives,
         rewards: Rewards { text: rewards, ..Default::default() },
+        gift: gift.into_iter().collect(),
         ..Default::default()
     }
 }
@@ -744,6 +758,15 @@ mod tests {
         let o = parse_quest("T", q, &Catalog::default(), &items).objectives;
         assert_ne!(o[1].id, o[2].id);
         assert_eq!((o[1].fir, o[2].fir), (true, false));
+    }
+
+    #[test]
+    fn rewards_identify_a_quest() {
+        let q = "==Rewards==\n* +8,000 EXP\n* 150 [[Euros]]\n* 3× [[M4 mag]]\n* x2 [[Vest]]\n* 1,200× [[Raro]]\n";
+        let ids = [(fold("M4 mag"), "mag".to_owned()), (fold("Vest"), "vest".to_owned()), (fold("Euros"), EUROS.to_owned())];
+        let items = ids.iter().map(|(n, i)| (n.clone(), i)).collect();
+        let g = parse_quest("T", q, &Catalog::default(), &items).gift;
+        assert_eq!(g, [("?Raro".to_owned(), 1200), ("mag".to_owned(), 3), ("vest".to_owned(), 2)]);
     }
 
     #[test]

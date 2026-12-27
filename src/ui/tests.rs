@@ -118,7 +118,7 @@ fn raid_tour(h: &mut H) {
     let of = |name: &str| atlas.iter().find(|m| m.name == name).unwrap();
     let has = |map: &str, exit: &str| of(map).exits.iter().any(|e| e.name.en == exit);
     assert!(!has("Ground Zero", "Scav Bunker") && !has("Ground Zero", "Pinewood Basement (Co-Op)") && !has("Customs", "UN Dorms V-Ex"));
-    assert!(has("Customs", "Dorms V-Ex") && has("Lighthouse", "Road to Reserve V-Ex") && has("Woods", "RUAF Gate"));
+    assert!(has("Customs", "Dorms V-Ex") && has("Lighthouse", "Southern Road") && has("Woods", "RUAF Gate"));
     for m in &atlas {
         let Some(plan) = &m.plan else { continue };
         for e in &m.exits {
@@ -186,8 +186,107 @@ fn raid_tour(h: &mut H) {
     }
     let a = h.state_mut();
     a.p = start;
-    a.undo = None;
+    a.undo.clear();
     a.d = Derived::new(&a.cat, &a.p);
+}
+
+/// El juego apunta en sus registros una misión empezada, otra terminada y una raid.
+fn auto_tour(h: &mut H) {
+    use crate::logs::tests::{append, message};
+    let start = h.state().p.clone();
+    let game = store::dir().join("juego");
+    let _ = std::fs::remove_dir_all(&game);
+    let dir = game.join("Logs").join("log_2099.01.01_10-00-00_1.4");
+    let (app, push) = (dir.join("x application_000.log"), dir.join("x push-notifications_000.log"));
+    append(&app, "2099-01-01 10:00:00.000|1.4|Info|application|Session mode: PvpSeason\r\n");
+    append(&push, &message("2099-01-01 10:00:01.000", 1, "nada", "x", now() as i64, &[]));
+    let (first, active) = (find(h, "Shortage"), find(h, "Hot Wheels"));
+    let ids: Vec<(String, String)> = [first, active].iter().map(|i| &h.state().cat.tasks[*i]).map(|t| (t.id.clone(), t.trader.clone())).collect();
+    assert!(!h.state().p.done.contains(&ids[0].0) && h.state().d.status[active] != Status::Available);
+
+    // Se activa en Personaje y encuentra la carpeta.
+    click(h, "Personaje");
+    let auto = "Marcar las misiones leyendo los registros del juego";
+    h.get_by_role_and_label(accesskit::Role::CheckBox, auto).scroll_to_me();
+    h.run_steps(40);
+    h.get_by_role_and_label(accesskit::Role::CheckBox, auto).click();
+    h.run_steps(5);
+    h.state_mut().setup.as_mut().unwrap().set_folder(game.to_str().unwrap());
+    h.run_steps(5);
+    h.get_by_label_contains("Registros encontrados en").scroll_to_me();
+    shot(h, "16-marcado-automatico");
+    click(h, "Guardar");
+    assert!(saved().auto.on);
+    until(h, "lectura de los registros", |a| a.ear.is_some());
+    std::thread::sleep(Duration::from_secs(4));
+    append(&push, &message("2099-01-01 10:01:00.000", 12, &format!("{} successMessageText", ids[0].0), &ids[0].1, now() as i64, &[]));
+    append(&push, &message("2099-01-01 10:01:01.000", 10, &format!("{} description", ids[1].0), &ids[1].1, now() as i64, &[]));
+    until(h, "misión marcada por el juego", |a| a.p.done.contains(&ids[0].0) && a.p.auto.active.contains(&ids[1].0));
+    assert!(saved().done.contains(&ids[0].0));
+    assert_eq!(h.state().d.status[active], Status::Available);
+    h.state_mut().tab = Tab::Quests;
+    h.run_steps(5);
+    h.state_mut().quests.open(active);
+    shot(h, "16-en-curso");
+
+    // Deshacer no hace que se vuelva a marcar.
+    h.state_mut().undo();
+    assert!(!saved().done.contains(&ids[0].0) && saved().auto.active.contains(&ids[1].0));
+    append(&app, "2099-01-01 10:02:00.000|1.4|Debug|application|TRACE-NetworkGameCreate profileStatus: 'Status: Busy, Location: bigmap, Sid: 1'\r\n");
+    h.state_mut().p.raid_map = "Woods".into();
+    until(h, "mapa de la raid", |a| a.p.raid_map == "Customs" && a.tab == Tab::Raid);
+    assert!(!saved().done.contains(&ids[0].0));
+    shot(h, "16-raid");
+
+    // Una que no se reconoce se pregunta.
+    let peace = h.state().cat.traders.iter().find(|t| t.name == "Peacekeeper").unwrap().id.clone();
+    append(&push, &message("2099-01-01 10:03:00.000", 12, "ffffffffffffffffffffffff successMessageText", &peace, now() as i64, &[]));
+    until(h, "pregunta", |a| a.p.doubt(&a.cat).is_some());
+    shot(h, "16-pregunta");
+    click(h, "Ninguna de estas");
+    assert!(h.state().p.doubt(&h.state().cat).is_none());
+
+    let a = h.state_mut();
+    a.p = start;
+    a.undo.clear();
+    a.d = Derived::new(&a.cat, &a.p);
+    h.run_steps(5);
+    assert!(h.state().ear.is_none());
+    std::fs::remove_dir_all(&game).unwrap();
+}
+
+/// Cada paso se deshace por separado, y los toques seguidos sobre un número cuentan como uno.
+fn undo_tour(h: &mut H) {
+    let start = h.state().p.clone();
+    let none = egui::Context::default();
+    let key = "prueba".to_owned();
+    h.state_mut().undo.clear();
+    let i = find(h, "Shortage");
+    h.state_mut().apply(vec![Action::Toggle(i)], &none);
+    for n in 1..=3 {
+        h.state_mut().apply(vec![Action::Stock(key.clone(), Stock { fir: 0, other: n })], &none);
+    }
+    // El aviso habla de la misión: su botón no puede deshacer el objeto.
+    h.run_steps(5);
+    assert!(h.query_by_label("Deshacer").is_none());
+    assert_eq!(h.state().undo.len(), 2);
+    h.state_mut().undo();
+    assert!(!saved().stock.contains_key(&key) && saved().done.contains(&h.state().cat.tasks[i].id));
+    h.state_mut().undo();
+    assert!(!saved().done.contains(&h.state().cat.tasks[i].id));
+    // Lo que falla al guardar no lo borra una descarga que sale bien, y se ve también en Personaje.
+    h.state_mut().error = Some("Error de prueba".into());
+    click(h, "Personaje");
+    assert!(h.query_by_label("Error de prueba").is_some());
+    click(h, "Cerrar");
+    assert_eq!(h.state().error, None);
+    click(h, "Cancelar");
+    let a = h.state_mut();
+    a.p = start;
+    a.undo.clear();
+    a.toast = None;
+    a.d = Derived::new(&a.cat, &a.p);
+    h.run_steps(3);
 }
 
 #[test]
@@ -198,7 +297,7 @@ fn tour() {
     let mut h = Harness::builder().with_size([1440.0, 900.0]).wgpu().build_eframe(|cc| App::new(&cc.egui_ctx));
     h.input_mut().max_texture_side = Some(8192);
     until(&mut h, "sincronización", |a| a.job.is_none());
-    assert_eq!(h.state().error, None);
+    assert_eq!((&h.state().error, &h.state().sync_error), (&None, &None));
 
     h.get_by_label("Ref's Builders").click();
     h.get_by_label("Advanced Hideout").click();
@@ -229,12 +328,12 @@ fn tour() {
     assert!(saved().done.is_empty() && saved().stock[&salewa].fir == 5);
 
     // Una condición que el programa no puede comprobar.
-    let i = open(&mut h, "Compensation for Damage - Trust");
+    let i = open(&mut h, "Compensation for Damage - Wergild");
     assert!(matches!(h.state().d.status[i], Status::Locked(_)));
     shot(&mut h, "4-condicion");
-    h.get_by_role_and_label(accesskit::Role::CheckBox, "Karma de Scav de -1 o menos").click();
+    h.get_by_role_and_label(accesskit::Role::CheckBox, "Karma de Scav de -3 o menos").click();
     h.run_steps(5);
-    assert_eq!(h.state().d.status[i], Status::Available);
+    assert!(!matches!(&h.state().d.status[i], Status::Locked(b) if b.iter().any(|b| matches!(b, Block::Confirm(_)))));
     open(&mut h, "Hot Wheels");
     shot(&mut h, "4-bloqueada");
 
@@ -251,9 +350,33 @@ fn tour() {
     h.get_all_by_label_contains(", faltan ").nth(20).unwrap().click();
     h.run_steps(8);
     shot(&mut h, "6-objetos-ficha");
+    assert!(h.query_by_label("Cómo conseguirlo").is_some());
     h.get_all_by_role_and_label(accesskit::Role::Button, "+").next().unwrap().click();
     h.run_steps(5);
     assert_eq!(total(), before + 1);
+    // Uno que se compra, se cambia y se fabrica.
+    let a = h.state();
+    let all = NeedFilter { give: true, plant: true, keys: true, hideout: true, only_now: false };
+    let many = needs(&a.cat, &a.p, &a.d, all).into_iter().filter(|n| n.items.len() == 1 && n.other > 0 && n.stock(&a.p) == Stock::default())
+        .max_by_key(|n| {
+            let list = crate::market::offers(&a.cat, &a.p, &n.items[0]);
+            (list.iter().any(|o| o.counts_as_found()), list.len())
+        }).unwrap();
+    let name = a.cat.item_name(&many.items[0]).to_owned();
+    h.state_mut().tab = Tab::Raid;
+    h.run_steps(3);
+    h.state_mut().items = Default::default();
+    h.state_mut().tab = Tab::Items;
+    h.run_steps(40);
+    h.get_by_role(accesskit::Role::TextInput).focus();
+    h.run_steps(2);
+    h.get_by_role(accesskit::Role::TextInput).type_text(&name);
+    h.run_steps(5);
+    h.get_by_label_contains(&format!("{name}, faltan ")).click();
+    h.run_steps(8);
+    shot(&mut h, "6-objetos-formas");
+    assert!(h.query_all_by_label_contains("Fabricar en ").next().is_some());
+    h.state_mut().items = Default::default();
     h.set_size(vec2(1020.0, 620.0));
     shot(&mut h, "6-objetos-pequena");
     h.set_size(vec2(1440.0, 900.0));
@@ -318,6 +441,8 @@ fn tour() {
     shot(&mut h, "15-sin-animaciones");
     h.state_mut().p.still = false;
     h.run_steps(2);
+    undo_tour(&mut h);
+    auto_tour(&mut h);
     click(&mut h, "Personaje");
     shot(&mut h, "12-editar-personaje");
 

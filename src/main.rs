@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! TrackTarkov: tracker local de misiones y hideout.
+mod auto;
 mod exits;
 mod images;
+mod logs;
+mod market;
 mod model;
 mod progress;
 mod raid;

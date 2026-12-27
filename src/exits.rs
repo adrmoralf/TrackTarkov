@@ -138,7 +138,18 @@ pub fn check(map: &mut MapInfo, page: &str, items: &HashMap<String, String>) {
             None => (true, false),
             Some(f) => (f.contains("All") || f.contains("PMC"), f.contains("All") || f.contains("Scav")),
         };
-        let (needs, item) = needs(row, items);
+        let (mut needs, mut item) = needs(row, items);
+        // Mientras manda UNTAR, el coche es el de al lado, "UN Dorms V-Ex", y no quiere rublos.
+        let un = map.exits.iter().find(|e| {
+            e.name.en.starts_with("UN ") && e.name.en.ends_with("V-Ex") && e.item.as_deref() == Some(EUROS) && (e.x - old.x).hypot(e.z - old.z) < 5.0
+        });
+        if let Some(un) = un && let Some(pay) = needs.iter_mut().find(|n| n.en.starts_with("Paid in roubles")) {
+            *pay = t(
+                format!("Paid in euros, about {}, up to 4 players. The price depends on your Scav karma", un.fee),
+                format!("Se paga en euros, unos {}, hasta 4 jugadores. El precio depende de tu karma de Scav", un.fee),
+            );
+            item = Some(EUROS.to_owned());
+        }
         out.push(Exit { name: Text::same(name(row)), pmc, scav, needs, item: item.or_else(|| old.item.clone()), ..*old });
     }
     if !out.is_empty() {
@@ -162,7 +173,7 @@ mod tests {
         ==Transits==\n{| class=\"wikitable\"\n!Transit\n!Name\n!Faction\n!Requirements\n|-\n!x\n!Transit to The Lab\n|PMC\n|Only available 1 min after raid start<br/>[[File:K.png|link=Lab card]] per player\n|}\n";
 
     fn exit(name: &str, x: f32) -> Exit {
-        Exit { name: Text::same(name), x, z: 0.0, pmc: true, scav: false, needs: Vec::new(), item: None }
+        Exit { name: Text::same(name), x, z: 0.0, pmc: true, scav: false, needs: Vec::new(), item: None, fee: 0 }
     }
 
     #[test]
@@ -178,6 +189,14 @@ mod tests {
         assert!(m.exits[0].needs[0].es.starts_with("Se paga en rublos") && m.exits[0].needs.len() == 3, "{:?}", m.exits[0].needs);
         assert_eq!((m.exits[1].needs.len(), m.exits[1].needs[0].es.as_str(), m.exits[1].item.as_deref()), (1, "Hace falta Factory key", Some("fk")));
         assert_eq!((m.places[0].needs[0].es.as_str(), m.places[0].item.as_deref()), ("Hace falta Lab card por jugador", Some("lc")));
+        // Con el coche de UNTAR al lado, se paga en euros.
+        let mut un = MapInfo {
+            exits: vec![exit("Dorms V-Ex", 3.0), Exit { item: Some(EUROS.into()), fee: 150, ..exit("UN Dorms V-Ex", 3.0) }],
+            ..Default::default()
+        };
+        check(&mut un, PAGE, &items);
+        assert_eq!((un.exits.len(), un.exits[0].item.as_deref()), (1, Some(EUROS)));
+        assert!(un.exits[0].needs[0].es.starts_with("Se paga en euros, unos 150"));
         // Sin tabla no se pierde nada.
         let before = m.exits.clone();
         check(&mut m, "==Notes==\nNada", &items);

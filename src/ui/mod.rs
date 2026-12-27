@@ -11,7 +11,7 @@ mod version;
 #[cfg(test)]
 mod tests;
 
-use crate::{images::Images, model::*, progress::*, store, sync::{self, Change, Msg}, wiki::{self, Wiki}};
+use crate::{auto::Heard, images::Images, logs, model::*, progress::*, store, sync::{self, Change, Msg}, wiki::{self, Wiki}};
 use eframe::egui::{self, *};
 use std::f32::consts::PI;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -48,6 +48,8 @@ pub enum Action {
     Module(usize),
     /// El jugador dice que cumple (o ya no) un requisito que no se puede comprobar.
     Confirm(String, bool),
+    /// Qué misión es una que el juego da por terminada y no se reconoce.
+    Answer(String, Option<String>),
     Refresh,
     Setup,
 }
@@ -71,17 +73,33 @@ impl Ctx<'_> {
 struct Toast {
     text: String,
     until: Instant,
-    undo: bool,
+    /// Paso que deshace su botón. Si luego cambia otra cosa, el botón desaparece.
+    undo: Option<u64>,
     /// Cuándo ha salido, en el reloj de egui.
     born: Option<f64>,
 }
+
+/// Progreso antes de un cambio.
+struct Step {
+    id: u64,
+    before: Progress,
+    /// Para juntar los toques seguidos sobre el mismo número.
+    what: Option<String>,
+    at: Instant,
+}
+
+/// Cambios que se pueden deshacer.
+const STEPS: usize = 30;
 
 pub struct App {
     cat: Catalog,
     wiki: Wiki,
     p: Progress,
     d: Derived,
-    undo: Option<Progress>,
+    undo: Vec<Step>,
+    steps: u64,
+    /// Carpeta y fecha con las que se leen los registros del juego.
+    ear: Option<((String, i64), logs::Ear)>,
     imgs: Images,
     tab: Tab,
     raid: raid::State,
@@ -95,6 +113,8 @@ pub struct App {
     job: Option<Receiver<Msg>>,
     status: String,
     error: Option<String>,
+    /// Problemas al bajar los datos: se van solos cuando una descarga sale bien.
+    sync_error: Option<String>,
     next_sync: Instant,
     toast: Option<Toast>,
     version: version::State,
@@ -118,7 +138,10 @@ impl App {
         Self {
             d, cat, p, error, setup,
             wiki: sync::load_wiki(),
-            undo: None,
+            undo: Vec::new(),
+            steps: 0,
+            ear: None,
+            sync_error: None,
             imgs: Images::new(ctx),
             tab: Tab::Raid,
             raid: Default::default(),
@@ -157,7 +180,7 @@ impl App {
             match msg {
                 Msg::Status(s) => self.status = s,
                 Msg::Failed(e) => {
-                    self.error = Some(e);
+                    self.sync_error = Some(e);
                     self.job = None;
                     self.next_sync = Instant::now() + RETRY_AFTER;
                 }
@@ -165,7 +188,7 @@ impl App {
                     self.job = None;
                     let ok = o.warnings.is_empty();
                     self.next_sync = Instant::now() + if ok { SYNC_EVERY } else { RETRY_AFTER };
-                    self.error = (!ok).then(|| o.warnings.join("\n"));
+                    self.sync_error = (!ok).then(|| o.warnings.join("\n"));
                     // Los índices apuntan al catálogo viejo: se conserva la selección por id.
                     let keep = |i: Option<usize>, old: &Catalog| {
                         i.and_then(|i| old.tasks.get(i)).and_then(|t| o.catalog.index.get(&t.id)).copied()
@@ -191,6 +214,9 @@ impl App {
                         self.report(self.p.save());
                     }
                     self.d = Derived::new(&self.cat, &self.p);
+                    let before = self.p.clone();
+                    let heard = self.p.settle(&self.cat);
+                    self.heard(before, &heard);
                 }
             }
         }
@@ -207,14 +233,78 @@ impl App {
         }
     }
 
+    /// Lee lo que cuenta el juego, si el jugador lo ha activado y el progreso es el de esta temporada.
+    fn listen(&mut self, ctx: &egui::Context) {
+        let season = self.cat.season.as_ref().filter(|s| self.p.auto.on && self.p.setup_done && s.number == self.p.season);
+        let since = season.map(|s| (s.start.unwrap_or_else(today) * 86_400).max(self.p.auto.from));
+        if since != self.ear.as_ref().map(|e| e.0.1) || self.ear.as_ref().is_some_and(|e| e.0.0 != self.p.auto.folder) {
+            self.ear = since.map(|t| ((self.p.auto.folder.clone(), t), logs::listen(ctx.clone(), self.p.auto.folder.clone(), t)));
+        }
+        while let Some(Ok(msg)) = self.ear.as_ref().map(|e| e.1.inbox.try_recv()) {
+            match msg {
+                logs::Msg::Quests(events) => {
+                    let before = self.p.clone();
+                    let heard = self.p.hear(&self.cat, &events);
+                    self.heard(before, &heard);
+                }
+                logs::Msg::Map(id) => {
+                    let Some(m) = self.cat.atlas.iter().find(|m| m.ids.iter().any(|x| x.eq_ignore_ascii_case(&id))) else { continue };
+                    let text = format!("Entrando en {}", m.name);
+                    if m.name != self.p.raid_map {
+                        self.p.raid_map = m.name.clone();
+                        self.report(self.p.save());
+                    }
+                    self.tab = Tab::Raid;
+                    self.say(text, false);
+                }
+                logs::Msg::Missing => {
+                    self.error = Some("No encuentro los registros del juego. Indica en Personaje dónde está instalado, o quita allí el marcado automático.".into());
+                }
+            }
+        }
+    }
+
+    /// Guarda y anuncia lo que se ha marcado solo.
+    fn heard(&mut self, before: Progress, heard: &Heard) {
+        if self.p == before {
+            return;
+        }
+        self.d = Derived::new(&self.cat, &self.p);
+        self.report(self.p.save());
+        if let Some(text) = heard.text(&self.cat) {
+            self.say(text, true);
+            self.remember(before, None);
+        }
+    }
+
+    /// Con `undo`, el aviso lleva un botón para deshacer el cambio que se recuerde a continuación.
     fn say(&mut self, text: String, undo: bool) {
+        let undo = undo.then_some(self.steps + 1);
         self.toast = Some(Toast { text, undo, until: Instant::now() + Duration::from_secs(6), born: None });
     }
 
+    fn remember(&mut self, before: Progress, what: Option<String>) {
+        // Que el juego diga algo no es un cambio que deshacer.
+        if (Progress { auto: self.p.auto.clone(), ..before.clone() }) == self.p {
+            return;
+        }
+        if let Some(last) = self.undo.last_mut() && what.is_some() && last.what == what && last.at.elapsed() < Duration::from_millis(1500) {
+            last.at = Instant::now();
+            return;
+        }
+        self.steps += 1;
+        self.undo.push(Step { id: self.steps, before, what, at: Instant::now() });
+        if self.undo.len() > STEPS {
+            self.undo.remove(0);
+        }
+    }
+
     fn undo(&mut self) {
-        if let Some(p) = self.undo.take() {
-            let (raid_map, map_layers) = (std::mem::take(&mut self.p.raid_map), self.p.map_layers);
-            self.p = Progress { raid_map, map_layers, ..p };
+        if let Some(step) = self.undo.pop() {
+            let now = std::mem::take(&mut self.p);
+            self.p = Progress { raid_map: now.raid_map, map_layers: now.map_layers, auto: now.auto, ..step.before };
+            // Los datos pueden haberse actualizado desde entonces.
+            self.p.migrate(&self.cat);
             self.d = Derived::new(&self.cat, &self.p);
             self.report(self.p.save());
             self.toast = None;
@@ -222,6 +312,16 @@ impl App {
     }
 
     fn apply(&mut self, actions: Vec<Action>, ctx: &egui::Context) {
+        if actions.is_empty() {
+            return;
+        }
+        let what = match actions.as_slice() {
+            [Action::Stock(k, _)] => Some(format!("alijo {k}")),
+            [Action::RefCost(id, _)] => Some(format!("coste {id}")),
+            [Action::Objective(t, o, _)] => Some(format!("objetivo {t} {o}")),
+            [Action::Level(_)] => Some("nivel".to_owned()),
+            _ => None,
+        };
         let before = self.p.clone();
         let (mut map, mut layers) = (None, self.p.map_layers);
         for a in actions {
@@ -301,14 +401,22 @@ impl App {
                 Action::Confirm(text, on) => {
                     if on { self.p.confirmed.insert(text); } else { self.p.confirmed.remove(&text); }
                 }
+                Action::Answer(task, which) => {
+                    if let Some(text) = self.p.answer(cat, &task, which.as_deref()).text(cat) {
+                        self.say(text, true);
+                    }
+                }
                 Action::Refresh => self.refresh(ctx),
                 Action::Setup => self.setup = Some(setup::State::new(&self.p, true)),
             }
         }
         if self.p != before {
-            self.undo = Some(before);
             self.d = Derived::new(&self.cat, &self.p);
             self.report(self.p.save());
+            self.remember(before, what);
+        } else if let Some(t) = &mut self.toast && t.undo.is_some_and(|id| id > self.steps) {
+            // No ha cambiado nada: no hay nada que deshacer.
+            t.undo = None;
         }
         if layers != self.p.map_layers {
             self.p.map_layers = layers;
@@ -478,6 +586,7 @@ impl eframe::App for App {
             ctx.all_styles_mut(|s| s.animation_time = secs);
         }
         self.poll(ctx);
+        self.listen(ctx);
         self.version.poll(ctx);
         self.spin(ctx);
         let typing = ctx.memory(|m| m.focused().is_some());
@@ -491,8 +600,10 @@ impl eframe::App for App {
         let mut out = Vec::new();
 
         if self.setup.is_some() && !self.cat.tasks.is_empty() {
+            self.problems(ui);
             let mut page = self.page(ui);
             self.show_setup(&mut page);
+            self.show_toast(&ctx);
             return;
         }
         Panel::top("cabecera").exact_size(54.0).show_separator_line(false)
@@ -502,16 +613,7 @@ impl eframe::App for App {
             Panel::top("marcha").show_separator_line(false)
                 .frame(Frame::new().fill(BG).inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 2 })).show(ui, |ui| self.season_strip(ui));
         }
-        if let Some(e) = self.error.clone() {
-            Panel::top("error").frame(panel(Color32::from_rgb(82, 40, 42), 10)).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(e);
-                    if ui.button("Cerrar").clicked() {
-                        self.error = None;
-                    }
-                });
-            });
-        }
+        self.problems(ui);
         let new_season = self.cat.season.as_ref().filter(|s| self.p.setup_done && s.number > self.p.season && self.p.season > 0);
         if let Some(s) = new_season {
             Panel::top("temporada").frame(panel(HOVER, 10)).show(ui, |ui| {
@@ -538,6 +640,25 @@ impl eframe::App for App {
                         out.extend(unasked.iter().map(|t| Action::Loyalty(t.id.clone(), 0)));
                     }
                     ui.label(muted("Los abre la historia. Hasta entonces, sus misiones salen bloqueadas."));
+                });
+            });
+        }
+
+        if let Some((task, u, list)) = self.p.doubt(&self.cat) {
+            Panel::top("duda").show_separator_line(false).frame(Frame::new().fill(HOVER).inner_margin(Margin::symmetric(20, 9))).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Has terminado una misión de {} que no reconozco. ¿Cuál es?", self.cat.trader_name(&u.trader))).font(medium(15.5)));
+                    ComboBox::from_id_salt(("cuál es", task)).width(260.0).selected_text("Elegir misión").show_ui(ui, |ui| {
+                        for i in list {
+                            let t = &self.cat.tasks[i];
+                            if ui.selectable_label(false, &t.name.en).clicked() {
+                                out.push(Action::Answer(task.to_owned(), Some(t.id.clone())));
+                            }
+                        }
+                    });
+                    if ui.button("Ninguna de estas").clicked() {
+                        out.push(Action::Answer(task.to_owned(), None));
+                    }
                 });
             });
         }
@@ -579,6 +700,21 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Lo que ha fallado, encima de cualquier pantalla.
+    fn problems(&mut self, ui: &mut Ui) {
+        for (id, slot) in [("error", &mut self.error), ("error de datos", &mut self.sync_error)] {
+            let Some(text) = slot.clone() else { continue };
+            Panel::top(id).show_separator_line(false).frame(panel(Color32::from_rgb(82, 40, 42), 10)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text);
+                    if ui.button("Cerrar").clicked() {
+                        *slot = None;
+                    }
+                });
+            });
+        }
+    }
+
     fn show_toast(&mut self, ctx: &egui::Context) {
         let Some(t) = &mut self.toast else { return };
         let now = Instant::now();
@@ -591,6 +727,7 @@ impl App {
         let come = ease(since(ctx, *t.born.get_or_insert_with(|| clock(ctx)), 0.22));
         let go = if still(ctx) { 1.0 } else { (left.as_secs_f32() / 0.25).min(1.0) };
         ctx.request_repaint_after(if go < 1.0 { Duration::ZERO } else { left.saturating_sub(Duration::from_millis(250)).max(Duration::from_millis(1)) });
+        let can_undo = t.undo.is_some() && t.undo == self.undo.last().map(|s| s.id);
         let mut undo = false;
         // En la raid se pone por encima de la franja de equipo.
         let up = if self.tab == Tab::Raid && self.setup.is_none() { 190.0 } else { 18.0 };
@@ -599,7 +736,7 @@ impl App {
             Frame::new().fill(TEXT).corner_radius(6).inner_margin(Margin::symmetric(16, 9)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&t.text).font(medium(16.0)).color(DEEP));
-                    undo = t.undo && self.undo.is_some() && ui.button("Deshacer").clicked();
+                    undo = can_undo && ui.button("Deshacer").clicked();
                 });
             });
         });
@@ -621,15 +758,18 @@ impl App {
                     self.p.season_name = season.name.clone();
                 }
                 self.p.setup_done = true;
-                self.undo = Some(before);
                 self.setup = None;
                 self.d = Derived::new(&self.cat, &self.p);
                 self.report(self.p.save());
+                self.remember(before, None);
             }
             setup::Result::Reset => match self.p.archive() {
                 Ok(path) => {
-                    self.p = Progress { lang: self.p.lang, still: self.p.still, ..Default::default() };
-                    self.undo = None;
+                    // Si es la misma temporada, lo ya jugado no se vuelve a marcar.
+                    let same = self.cat.season.as_ref().is_some_and(|s| s.number == self.p.season);
+                    let auto = self.p.auto.fresh(if same { now() as i64 } else { 0 });
+                    self.p = Progress { lang: self.p.lang, still: self.p.still, auto, ..Default::default() };
+                    self.undo.clear();
                     self.setup = Some(setup::State::new(&self.p, false));
                     self.d = Derived::new(&self.cat, &self.p);
                     self.report(self.p.save());

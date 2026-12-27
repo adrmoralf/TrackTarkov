@@ -17,9 +17,15 @@ pub fn agent() -> ureq::Agent {
         .into()
 }
 
-const FEEDS: [&str; 15] = [
+/// El personaje de temporada tiene sus propios datos: otras misiones, salidas, precios y comerciantes.
+const MODE: &str = "pvp-season";
+/// Misiones del modo normal, para saber cuáles no están en temporada.
+const NORMAL_TASKS: &str = "tasks_normal";
+
+const FEEDS: [&str; 18] = [
     "tasks", "tasks_en", "tasks_es", "hideout", "hideout_en", "hideout_es", "traders",
     "traders_en", "traders_es", "maps", "maps_en", "maps_es", "items", "items_en", "items_es",
+    "crafts", "barters", NORMAL_TASKS,
 ];
 
 /// Descarga las fuentes que hayan cambiado (ETag). Todo o nada: solo se guardan
@@ -30,11 +36,19 @@ pub fn download(agent: &ureq::Agent, status: &dyn Fn(String)) -> Res<()> {
     for (i, feed) in FEEDS.iter().enumerate() {
         status(format!("Descargando datos del juego ({}/{})", i + 1, FEEDS.len()));
         let (file, tag) = (dir.join(format!("{feed}.json")), dir.join(format!("{feed}.etag")));
-        let mut req = agent.get(format!("https://json.tarkov.dev/regular/{feed}"));
-        if file.exists() && let Ok(etag) = fs::read_to_string(&tag) {
-            req = req.header("If-None-Match", etag);
+        let etag = if file.exists() { fs::read_to_string(&tag).ok() } else { None };
+        let call = |mode: &str, feed: &str| {
+            let mut req = agent.get(format!("https://json.tarkov.dev/{mode}/{feed}"));
+            if let Some(etag) = &etag {
+                req = req.header("If-None-Match", etag);
+            }
+            req.call().map_err(|e| format!("tarkov.dev no responde: {e}"))
+        };
+        let mut res = if *feed == NORMAL_TASKS { call("regular", "tasks")? } else { call(MODE, feed)? };
+        // Entre temporadas puede no haber datos propios.
+        if res.status() == 404 && *feed != NORMAL_TASKS {
+            res = call("regular", feed)?;
         }
-        let mut res = req.call().map_err(|e| format!("tarkov.dev no responde: {e}"))?;
         match res.status().as_u16() {
             304 => continue,
             200 => {}
@@ -204,16 +218,31 @@ struct RawItem {
     icon_link: Option<String>,
     #[serde(default)]
     wiki_link: Option<String>,
+    #[serde(default)]
+    avg24h_price: Option<f64>,
+    #[serde(default)]
+    last_low_price: Option<f64>,
+    #[serde(default)]
+    min_level_for_flea: Option<f64>,
+    #[serde(default)]
+    types: Vec<String>,
+    #[serde(default)]
+    buy_from_trader: Option<Vec<Value>>,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawItems {
     items: HashMap<String, RawItem>,
+    #[serde(default)]
+    flea_market: Value,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawMap {
     name: String,
     normalized_name: String,
+    #[serde(default)]
+    name_id: Option<String>,
     #[serde(default)]
     raid_duration: Option<f64>,
     #[serde(default)]
@@ -240,6 +269,8 @@ struct RawMaps {
 pub struct Built {
     pub catalog: Catalog,
     pub all_items: HashMap<String, Item>,
+    /// Páginas de la wiki de misiones que solo existen en el modo normal.
+    pub absent: HashSet<String>,
 }
 
 impl Built {
@@ -254,6 +285,8 @@ impl Built {
         for l in c.stations.iter().flat_map(|s| &s.levels) {
             used.extend(l.items.iter().map(|r| r.item.as_str()));
         }
+        c.recipes.retain(|r| used.contains(r.item.as_str()));
+        used.extend(c.recipes.iter().flat_map(|r| &r.needs).map(|n| n.item.as_str()));
         for m in &c.atlas {
             used.extend(m.exits.iter().filter_map(|e| e.item.as_deref()).chain(m.places.iter().filter_map(|p| p.item.as_deref())));
         }
@@ -493,6 +526,7 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
                 items: arr(fin, "items").iter().map(|r| (s(r, "item"), num(r, "count"))).collect(),
                 text: Vec::new(),
             },
+            gift: Vec::new(),
             kappa: t["kappaRequired"].as_bool().unwrap_or(false),
             seasonal: false,
             any_prereq: false,
@@ -540,11 +574,29 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
         }).collect(),
     }).collect();
 
-    let all_items = read::<RawItems>("items")?.items.into_iter().map(|(id, i)| {
+    let raw_items = read::<RawItems>("items")?;
+    let market = &raw_items.flea_market;
+    let flea_currency = arr(market, "allowedCurrencies").first().and_then(Value::as_str).unwrap_or("RUB").to_owned();
+    let mut rates: BTreeMap<String, f64> = BTreeMap::new();
+    let all_items: HashMap<String, Item> = raw_items.items.into_iter().map(|(id, i)| {
+        let shops = i.buy_from_trader.iter().flatten().map(|o| {
+            let shop = Shop {
+                trader: s(o, "trader"), price: num(o, "price"), currency: s(o, "currency"),
+                ll: num(o, "minTraderLevel").max(1) as u8, task: o["taskUnlock"].as_str().map(str::to_owned),
+            };
+            if shop.price >= 100 {
+                rates.entry(shop.currency.clone()).or_insert(f64::from(num(o, "priceRUB")) / f64::from(shop.price));
+            }
+            shop
+        }).collect();
+        let price = i.avg24h_price.or(i.last_low_price).filter(|_| !i.types.iter().any(|t| t == "noFlea"));
         let item = Item {
             name: it.get(&i.name),
             icon: i.icon_link.unwrap_or_default(),
             wiki: i.wiki_link.unwrap_or_default(),
+            flea: price.unwrap_or(0.0) as u32,
+            flea_level: num(market, "minPlayerLevel").max(i.min_level_for_flea.unwrap_or(0.0) as u32),
+            shops,
         };
         (id, item)
     }).collect();
@@ -563,15 +615,19 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
                 (old.pmc, old.scav) = (old.pmc || pmc, old.scav || scav);
             } else {
                 let item = e["transferItem"]["item"].as_str().map(str::to_owned);
-                exits.push(Exit { name, x, z, pmc, scav, needs: Vec::new(), item });
+                exits.push(Exit { name, x, z, pmc, scav, needs: Vec::new(), item, fee: num(&e["transferItem"], "count") });
             }
         }
         let source = plans.iter().find(|p| p.slug == m.normalized_name);
         let mut places = places(m, &mt, &mobs, &map_name);
         places.extend(source.iter().flat_map(|p| p.names.iter().cloned()));
         let plan = source.and_then(build_plan);
+        let mut ids: Vec<String> = maps_raw.values().filter(|x| base_map(&x.normalized_name, &slugs) == m.normalized_name)
+            .filter_map(|x| x.name_id.clone()).collect();
+        ids.sort();
         MapInfo {
             name: mt.get(&m.name).en,
+            ids,
             minutes: m.raid_duration.unwrap_or(0.0) as u32,
             players: m.players.clone().unwrap_or_default(),
             exits,
@@ -584,10 +640,37 @@ pub fn build(wiki_ll: &dyn Fn(&str) -> Option<u8>) -> Res<Built> {
     let mut maps: Vec<String> = map_name.into_values().collect();
     maps.sort();
     maps.dedup();
+    let here: HashSet<&str> = tasks.iter().map(|t| t.wiki_title.as_str()).collect();
+    let absent = read::<Value>(NORMAL_TASKS).ok().and_then(|v| v["tasks"].as_object().map(|all| {
+        all.values().map(|t| title_from_link(t["wikiLink"].as_str().unwrap_or_default()))
+            .filter(|t| !t.is_empty() && !here.contains(t.as_str())).collect()
+    })).unwrap_or_default();
+    let mut recipes = recipes("crafts", "productItem", &|r| Make::Craft {
+        station: s(r, "station"), level: num(r, "level") as u8, seconds: r["duration"].as_f64().unwrap_or(0.0) as u64,
+    });
+    recipes.extend(self::recipes("barters", "offeredItem", &|r| Make::Barter { trader: s(r, "trader"), ll: num(r, "minTraderLevel").max(1) as u8 }));
     let catalog = Catalog {
-        version: CATALOG_VERSION, updated_at: now(), traders, maps, atlas, tasks, stations, ..Default::default()
+        version: CATALOG_VERSION, updated_at: now(), traders, maps, atlas, tasks, stations, recipes, rates, flea_currency, ..Default::default()
     };
-    Ok(Built { catalog, all_items })
+    Ok(Built { catalog, all_items, absent })
+}
+
+/// Fabricaciones o trueques. Si faltan, la app funciona igual sin ellos.
+fn recipes(feed: &str, product: &str, make: &dyn Fn(&Value) -> Make) -> Vec<Recipe> {
+    let all: Vec<Value> = match read::<Value>(feed) {
+        Ok(Value::Array(v)) => v,
+        Ok(Value::Object(m)) => m.into_iter().map(|(_, v)| v).collect(),
+        _ => Vec::new(),
+    };
+    let count = |v: &Value| v["count"].as_f64().unwrap_or(1.0).round().max(1.0) as u32;
+    all.iter().map(|r| Recipe {
+        make: make(r),
+        task: r["taskUnlock"].as_str().map(str::to_owned),
+        item: s(&r[product], "item"),
+        count: count(&r[product]),
+        needs: arr(r, "requiredItems").iter()
+            .map(|n| Part { item: s(n, "item"), count: count(n), tool: n["attributes"]["tool"].as_bool().unwrap_or(false) }).collect(),
+    }).filter(|r| !r.item.is_empty()).collect()
 }
 
 #[cfg(test)]

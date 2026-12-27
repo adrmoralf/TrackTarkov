@@ -68,6 +68,51 @@ pub struct Item {
     pub name: Text,
     pub icon: String,
     pub wiki: String,
+    /// Precio medio en el mercado, en [`Catalog::flea_currency`]. 0: no hay ofertas o no se puede vender.
+    #[serde(default)]
+    pub flea: u32,
+    /// Nivel que hace falta para comprarlo allí.
+    #[serde(default)]
+    pub flea_level: u32,
+    #[serde(default)]
+    pub shops: Vec<Shop>,
+}
+
+/// Lo vende un comerciante.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Shop {
+    pub trader: String,
+    pub price: u32,
+    /// "RUB", "EUR" o "USD".
+    pub currency: String,
+    pub ll: u8,
+    /// Misión que lo desbloquea.
+    pub task: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub enum Make {
+    Craft { station: String, level: u8, seconds: u64 },
+    Barter { trader: String, ll: u8 },
+}
+
+/// Fabricación en el hideout o trueque con un comerciante.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Recipe {
+    pub make: Make,
+    pub task: Option<String>,
+    /// Lo que se obtiene, y cuántos.
+    pub item: String,
+    pub count: u32,
+    pub needs: Vec<Part>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Part {
+    pub item: String,
+    pub count: u32,
+    /// Hace falta tenerlo, pero no se gasta.
+    pub tool: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -113,6 +158,9 @@ pub struct Spot {
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 pub struct MapInfo {
     pub name: String,
+    /// Nombres internos del mapa y sus variantes, como "bigmap".
+    #[serde(default)]
+    pub ids: Vec<String>,
     pub minutes: u32,
     pub players: String,
     pub exits: Vec<Exit>,
@@ -136,6 +184,9 @@ pub struct Exit {
     pub needs: Vec<Text>,
     #[serde(default)]
     pub item: Option<String>,
+    /// Cuántos pide de [`Exit::item`].
+    #[serde(default)]
+    pub fee: u32,
 }
 
 fn yes() -> bool {
@@ -290,6 +341,10 @@ pub struct Task {
     pub prestige: bool,
     pub objectives: Vec<Objective>,
     pub rewards: Rewards,
+    /// Objetos que da una misión que solo está en la wiki, para reconocerla en el juego.
+    /// Los que no se encuentran por su nombre empiezan por [`UNREAD`].
+    #[serde(default)]
+    pub gift: Vec<(String, u32)>,
     pub kappa: bool,
     pub seasonal: bool,
 }
@@ -360,6 +415,14 @@ pub struct Catalog {
     pub items: BTreeMap<String, Item>,
     pub stations: Vec<Station>,
     pub season: Option<Season>,
+    /// Solo las de objetos que pide alguna misión o módulo.
+    #[serde(default)]
+    pub recipes: Vec<Recipe>,
+    /// Rublos que vale cada moneda.
+    #[serde(default)]
+    pub rates: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub flea_currency: String,
     #[serde(skip)]
     pub index: HashMap<String, usize>,
 }
@@ -369,6 +432,8 @@ pub const DOLLARS: &str = "5696686a4bdc2da3298b456a";
 pub const EUROS: &str = "569668774bdc2da2298b4568";
 pub const GP_COIN: &str = "5d235b4d86f7742e017bc88a";
 pub const LEGA: &str = "6656560053eaaa7a23349c86";
+
+pub const UNREAD: char = '?';
 
 pub fn is_money(id: &str) -> bool {
     matches!(id, ROUBLES | DOLLARS | EUROS)

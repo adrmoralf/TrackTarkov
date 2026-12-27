@@ -100,7 +100,7 @@ pub fn run(status: &dyn Fn(String)) -> Result<Outcome, String> {
     }
 
     let mut built = tarkovdev::build(&|t| wiki.ll(t))?;
-    wiki.merge(&mut built.catalog, &built.all_items);
+    wiki.merge(&mut built.catalog, &built.all_items, &built.absent);
     let catalog = built.finish();
     if let Some(old) = &old && catalog.tasks.len() * 2 < old.tasks.len() {
         return Err(format!(
@@ -120,7 +120,7 @@ fn same_goals(a: &[Objective], b: &[Objective]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| *a == Objective { spots: a.spots.clone(), ..b.clone() })
 }
 fn same_task(a: &Task, b: &Task) -> bool {
-    same_goals(&a.objectives, &b.objectives) && *a == Task { objectives: a.objectives.clone(), ..b.clone() }
+    same_goals(&a.objectives, &b.objectives) && *a == Task { objectives: a.objectives.clone(), gift: a.gift.clone(), ..b.clone() }
 }
 
 fn diff(old: &Catalog, new: &Catalog, wiki: &Wiki, edited: &[String]) -> Vec<Change> {
@@ -187,6 +187,18 @@ mod tests {
         assert!(o.warnings.is_empty());
         assert!(c.tasks.len() > 400 && c.stations.len() > 20 && c.season.is_some());
         assert!(c.tasks.iter().any(|t| t.seasonal));
+        // Datos de temporada: sin lo que solo existe en el modo normal, y con precios.
+        for gone in ["Surprise [PVP ZONE]", "Compensation for Damage - Trust", "New Beginning"] {
+            assert!(!c.tasks.iter().any(|t| t.wiki_title == gone), "{gone} no está en temporada");
+        }
+        let cable = c.tasks.iter().find(|t| t.wiki_title == "Lay the Cable").unwrap();
+        println!("mercado en {}, cambios {:?}, {} recetas, Lay the Cable da {:?}", c.flea_currency, c.rates, c.recipes.len(), cable.gift);
+        println!("{} de {} objetos con precio de mercado, {} en tiendas", c.items.values().filter(|i| i.flea > 0).count(), c.items.len(), c.items.values().filter(|i| !i.shops.is_empty()).count());
+        assert!(cable.gift.len() == 2 && c.recipes.len() > 100 && c.rates.contains_key("EUR"));
+        let cars = c.atlas.iter().flat_map(|m| &m.exits).filter(|e| e.item.as_deref() == Some(EUROS)).count();
+        println!("{cars} salidas en coche que se pagan en euros");
+        assert!(cars > 0);
+        assert!(c.atlas.iter().any(|m| m.ids.iter().any(|i| i == "bigmap")));
         let plans = c.atlas.iter().filter(|m| m.plan.is_some()).count();
         let spots: Vec<&Spot> = c.tasks.iter().flat_map(|t| &t.objectives).flat_map(|o| &o.spots).collect();
         let (mut inside, mut total) = (0, 0);

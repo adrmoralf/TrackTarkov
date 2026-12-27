@@ -1,5 +1,5 @@
 //! Progreso del personaje y reglas: qué está disponible y qué falta guardar.
-use crate::{model::*, store, wiki};
+use crate::{auto::Auto, model::*, store, wiki};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -41,6 +41,8 @@ pub struct Progress {
     pub map_layers: MapLayers,
     /// Sin animaciones.
     pub still: bool,
+    /// Marcado automático con los registros del juego.
+    pub auto: Auto,
     /// Lo que haya apuntado otra versión y esta no conozca: se conserva al guardar.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -53,7 +55,7 @@ impl Default for Progress {
             loyalty: BTreeMap::new(), confirmed: BTreeSet::new(), done: BTreeSet::new(), failed: BTreeSet::new(),
             objectives: BTreeMap::new(), stock: BTreeMap::new(), used: BTreeMap::new(),
             stations: BTreeMap::new(), refs_builders: false, advanced_hideout: false,
-            ref_costs: BTreeMap::new(), lang: Lang::Es, raid_map: String::new(), map_layers: MapLayers::default(), still: false, extra: Default::default(),
+            ref_costs: BTreeMap::new(), lang: Lang::Es, raid_map: String::new(), map_layers: MapLayers::default(), still: false, auto: Auto::default(), extra: Default::default(),
         }
     }
 }
@@ -145,7 +147,7 @@ impl Progress {
     pub fn has_trader(&self, cat: &Catalog, id: &str) -> bool {
         cat.trader(id).is_none_or(|t| t.story.is_none())
             || self.loyalty.get(id).is_some_and(|n| *n > 0)
-            || cat.tasks.iter().any(|t| t.trader == id && self.done.contains(&t.id))
+            || cat.tasks.iter().any(|t| t.trader == id && (self.done.contains(&t.id) || self.auto.active.contains(&t.id)))
     }
     /// Comerciantes por los que todavía no se ha preguntado.
     pub fn unasked<'a>(&self, cat: &'a Catalog) -> Vec<&'a Trader> {
@@ -159,7 +161,7 @@ impl Progress {
     /// propio identificador: se traspasa lo marcado.
     pub fn migrate(&mut self, cat: &Catalog) -> bool {
         let mut changed = false;
-        for set in [&mut self.done, &mut self.failed] {
+        for set in [&mut self.done, &mut self.failed, &mut self.auto.active] {
             let gone: Vec<String> = set.iter()
                 .filter(|id| id.starts_with(wiki::ID_PREFIX) && !cat.index.contains_key(*id)).cloned().collect();
             for id in gone {
@@ -493,6 +495,9 @@ fn resolve(
         Status::Done
     } else if p.failed.contains(&t.id) {
         Status::Failed
+    } else if p.auto.active.contains(&t.id) {
+        // Si el juego ya la ha dado, es que se cumple todo.
+        Status::Available
     } else {
         let mut b = Vec::new();
         if t.prestige {

@@ -650,6 +650,8 @@ struct Card {
     goals: Vec<(usize, Arc<Galley>)>,
     title: Arc<Galley>,
     ready: bool,
+    /// Aún no se ha aceptado en el juego: ahí no contaría.
+    offer: Option<Arc<Galley>>,
     size: Vec2,
 }
 
@@ -658,6 +660,7 @@ const PAD: f32 = 11.0;
 const NUM: f32 = 38.0;
 const BOX: f32 = 34.0;
 const TOP: f32 = 26.0;
+const OFFER: f32 = 22.0;
 
 impl Card {
     fn new(ui: &Ui, cx: &Ctx, s: &Stop, w: f32) -> Self {
@@ -669,8 +672,10 @@ impl Card {
             (*k, para(ui, o.text.get(cx.p.lang), FontId::proportional(14.5), MUTED, w - NUM - 14.0 - if many { 28.0 } else { 0.0 }, 3))
         }).collect();
         let body: f32 = goals.iter().map(|(k, g)| g.size().y.max(if many { 22.0 } else { 0.0 }) + 7.0 + if t.objectives[*k].count > 1 { 34.0 } else { 0.0 }).sum();
-        let h = PAD * 2.0 + title.size().y.max(TOP) + 5.0 + body - 7.0;
-        Self { task: s.task, goals, title, ready: s.ready, size: vec2(w, h) }
+        let offer = (cx.p.auto.on && !cx.p.auto.active.contains(&t.id))
+            .then(|| para(ui, &format!("Acéptala antes con {}", cx.cat.trader_name(&t.trader)), medium(14.0), AMBER, w - NUM - 14.0, 1));
+        let h = PAD * 2.0 + title.size().y.max(TOP) + 5.0 + body - 7.0 + if offer.is_some() { OFFER } else { 0.0 };
+        Self { task: s.task, goals, title, ready: s.ready, offer, size: vec2(w, h) }
     }
 
     /// `true` si el ratón está encima.
@@ -704,6 +709,10 @@ impl Card {
 
         let many = self.goals.len() > 1;
         let mut y = inner.top() + head_h + 5.0;
+        if let Some(g) = self.offer {
+            ui.painter().galley(pos2(inner.left() + NUM, y - 2.0), g, AMBER);
+            y += OFFER;
+        }
         for (k, g) in self.goals {
             let o = &t.objectives[k];
             let h = g.size().y.max(if many { 22.0 } else { 0.0 });

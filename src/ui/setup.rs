@@ -1,8 +1,8 @@
 //! Datos del personaje: primera apertura, cambios y temporada nueva.
 use super::theme::*;
-use crate::{images::Images, model::*, progress::*};
+use crate::{images::Images, logs, model::*, progress::*};
 use eframe::egui::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 const WIDTH: f32 = 780.0;
 
@@ -20,6 +20,10 @@ pub struct State {
     refs: bool,
     advanced: bool,
     still: bool,
+    auto: bool,
+    folder: String,
+    /// Dónde están los registros del juego, si se han encontrado.
+    logs: Option<PathBuf>,
     stations: BTreeMap<String, u8>,
     confirm: bool,
 }
@@ -29,6 +33,7 @@ impl State {
         Self {
             editing, faction: p.faction.clone(), level: p.level, refs: p.refs_builders,
             advanced: p.advanced_hideout, still: p.still, stations: p.stations.clone(), confirm: false,
+            auto: p.auto.on, folder: p.auto.folder.clone(), logs: if p.auto.on { logs::find(&p.auto.folder) } else { None },
         }
     }
 
@@ -38,6 +43,11 @@ impl State {
         p.refs_builders = self.refs;
         p.advanced_hideout = self.advanced;
         p.still = self.still;
+        p.auto.on = self.auto;
+        p.auto.folder = self.folder.trim().to_owned();
+        if !self.auto {
+            p.auto.stop();
+        }
         for s in &cat.stations {
             if let Some(n) = self.stations.get(&s.id) && *n != p.station(s) {
                 p.set_station(s, *n, false);
@@ -98,6 +108,24 @@ impl State {
                             });
                         }
 
+                        section(ui, "Marcado automático");
+                        let mut look = toggle(ui, &mut self.auto, "Marcar las misiones leyendo los registros del juego").changed();
+                        ui.label(muted("Cuando entregas una misión en el juego, se marca aquí. Al entrar en una raid, se abre su mapa. Los objetivos sueltos se siguen marcando a mano."));
+                        ui.label(muted("Solo lee los archivos de texto que el juego deja en su carpeta Logs. Battlestate no ha dicho si lo permite: actívalo solo si te parece bien."));
+                        if self.auto {
+                            ui.horizontal(|ui| {
+                                ui.label("Carpeta del juego");
+                                look |= ui.add(TextEdit::singleline(&mut self.folder).hint_text("Se busca sola").desired_width(420.0)).changed();
+                            });
+                            if look {
+                                self.logs = logs::find(&self.folder);
+                            }
+                            match &self.logs {
+                                Some(p) => ui.label(muted(format!("Registros encontrados en {}", p.display()))),
+                                None => ui.label(RichText::new("No encuentro los registros. Escribe la carpeta donde está instalado el juego.").color(AMBER)),
+                            };
+                        }
+
                         section(ui, "Aspecto");
                         toggle(ui, &mut self.still, "Quitar las animaciones");
 
@@ -140,6 +168,14 @@ impl State {
             });
         });
         out
+    }
+}
+
+#[cfg(test)]
+impl State {
+    pub fn set_folder(&mut self, folder: &str) {
+        self.folder = folder.to_owned();
+        self.logs = logs::find(folder);
     }
 }
 
